@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" width="1440" height="900" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Kütüphane: ajanlar ve insanlar için kaynaklı, yetkili ve onaylı bilgi akışı</title>
+  <defs>
+    <marker id="ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3b4a63"/>
+    </marker>
+    <marker id="okyesil" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2f7d5b"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1440" height="900" fill="#f7f8fa"/>
+
+  <text x="720" y="70" text-anchor="middle" font-size="34" font-weight="700" fill="#1d2433">Kütüphane</text>
+  <text x="720" y="108" text-anchor="middle" font-size="20" fill="#4a556b">Ajanlar ve insanlar aynı bilgiyi okur: her cevap kaynağıyla, her okuma yetkiyle, her yeni bilgi insan onayıyla.</text>
+
+  <!-- Sol: kullanıcılar -->
+  <g>
+    <rect x="60" y="200" width="250" height="150" rx="16" fill="#ffffff" stroke="#c9d1de" stroke-width="2"/>
+    <circle cx="110" cy="250" r="22" fill="#dfe8f7"/>
+    <rect x="98" y="238" width="24" height="24" rx="5" fill="#3d6fb5"/>
+    <text x="145" y="245" font-size="22" font-weight="700" fill="#1d2433">Yapay zekâ</text>
+    <text x="145" y="272" font-size="22" font-weight="700" fill="#1d2433">ajanı</text>
+    <text x="85" y="318" font-size="16" fill="#4a556b">Soru sorar, arar, not önerir</text>
+
+    <rect x="60" y="560" width="250" height="150" rx="16" fill="#ffffff" stroke="#c9d1de" stroke-width="2"/>
+    <circle cx="110" cy="610" r="22" fill="#e3f1ea"/>
+    <circle cx="110" cy="603" r="8" fill="#2f7d5b"/>
+    <path d="M96,624 Q110,610 124,624" fill="#2f7d5b"/>
+    <text x="145" y="605" font-size="22" font-weight="700" fill="#1d2433">İnsan</text>
+    <text x="145" y="632" font-size="22" font-weight="700" fill="#1d2433">(küratör)</text>
+    <text x="85" y="678" font-size="16" fill="#4a556b">Onaylar, telefonda imzalar</text>
+  </g>
+
+  <!-- Orta: Kütüphane -->
+  <rect x="440" y="160" width="560" height="600" rx="22" fill="#ffffff" stroke="#3b4a63" stroke-width="3"/>
+  <text x="720" y="205" text-anchor="middle" font-size="24" font-weight="700" fill="#1d2433">Kütüphane Core</text>
+
+  <g font-size="18" fill="#1d2433">
+    <rect x="475" y="235" width="490" height="96" rx="12" fill="#eef2f8"/>
+    <text x="500" y="272" font-weight="700">1 · Yetki kontrolü</text>
+    <text x="500" y="302" fill="#4a556b">Kimin neyi okuyabileceği her istekte denetlenir.</text>
+
+    <rect x="475" y="349" width="490" height="96" rx="12" fill="#eef2f8"/>
+    <text x="500" y="386" font-weight="700">2 · Sürümlü kitaplar ve dergiler</text>
+    <text x="500" y="416" fill="#4a556b">Üzerine yazılmaz; her sürüm geri çekilebilir.</text>
+
+    <rect x="475" y="463" width="490" height="96" rx="12" fill="#eef2f8"/>
+    <text x="500" y="500" font-weight="700">3 · Kaynaklı cevap [1]</text>
+    <text x="500" y="530" fill="#4a556b">Her bilgi kitap, sürüm ve pasaja bağlanır.</text>
+
+    <rect x="475" y="577" width="490" height="96" rx="12" fill="#e3f1ea"/>
+    <text x="500" y="614" font-weight="700">4 · İnsan onayı</text>
+    <text x="500" y="644" fill="#4a556b">Ajanın notu, kişi onaylayınca bilgi olur.</text>
+  </g>
+  <text x="720" y="730" text-anchor="middle" font-size="16" fill="#4a556b">MCP araçları ve HTTP ile bağlanılır · Docker Compose ile kurulur</text>
+
+  <!-- Sağ: model kapısı ve modeller -->
+  <rect x="1110" y="250" width="270" height="140" rx="16" fill="#ffffff" stroke="#c9d1de" stroke-width="2"/>
+  <text x="1245" y="300" text-anchor="middle" font-size="22" font-weight="700" fill="#1d2433">Model kapısı</text>
+  <text x="1245" y="330" text-anchor="middle" font-size="16" fill="#4a556b">Her model çağrısı kayıtlı</text>
+  <text x="1245" y="355" text-anchor="middle" font-size="16" fill="#4a556b">ve politikaya bağlı</text>
+
+  <rect x="1110" y="500" width="270" height="170" rx="16" fill="#ffffff" stroke="#c9d1de" stroke-width="2"/>
+  <text x="1245" y="545" text-anchor="middle" font-size="22" font-weight="700" fill="#1d2433">Modeller</text>
+  <text x="1245" y="580" text-anchor="middle" font-size="16" fill="#4a556b">Gömme (arama)</text>
+  <text x="1245" y="607" text-anchor="middle" font-size="16" fill="#4a556b">Sıralama</text>
+  <text x="1245" y="634" text-anchor="middle" font-size="16" fill="#4a556b">Cevap yazımı</text>
+
+  <!-- Oklar -->
+  <g stroke="#3b4a63" stroke-width="3" fill="none">
+    <path d="M310,255 L465,255" marker-end="url(#ok)"/>
+    <path d="M465,300 L320,300" marker-end="url(#ok)"/>
+    <path d="M1000,320 L1100,320" marker-end="url(#ok)"/>
+    <path d="M1245,390 L1245,490" marker-end="url(#ok)"/>
+  </g>
+  <g fill="#1d2433" font-size="15">
+    <text x="322" y="243">soru, arama</text>
+    <text x="330" y="325">kaynaklı cevap</text>
+    <text x="1010" y="305">yalnız izinli</text>
+    <text x="1010" y="345">metin</text>
+  </g>
+
+  <g stroke="#2f7d5b" stroke-width="3" fill="none">
+    <path d="M185,350 C185,450 185,470 185,550" stroke-dasharray="9 7" marker-end="url(#okyesil)"/>
+    <path d="M310,630 L465,630" marker-end="url(#okyesil)"/>
+  </g>
+  <g fill="#2f7d5b" font-size="15">
+    <text x="196" y="440">not önerisi</text>
+    <text x="196" y="460">kürasyona düşer</text>
+    <text x="322" y="618">onay + imza</text>
+  </g>
+
+  <text x="720" y="830" text-anchor="middle" font-size="18" fill="#1d2433">Okuma izni olmayan metin hiçbir modele gitmez; okuyucu, göremeyeceği bir kitabın varlığını bile öğrenmez.</text>
+</svg>
