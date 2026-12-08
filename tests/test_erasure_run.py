@@ -830,3 +830,48 @@ def test_a_plan_digest_that_was_run_for_one_scope_is_not_accepted_for_another(ru
     assert tables_state(env) == before
     assert env.execute("SELECT count(*) FROM chunk WHERE path = %s AND erasure IS NULL", (POLICY_FILE,)).fetchone()[0] > 0
     assert not erase(env, key, plan=plan, **scope_of(env, RUNBOOK))["changed"]  # the same scope, in another order too
+
+
+def sparse_tar(name: str, real_size: int) -> bytes:
+    """A small archive whose one member claims `real_size` bytes (a sparse file): opening it would allocate that much."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        info = tarfile.TarInfo("GNUSparseFile.0/" + name)
+        block = b"0\n".ljust(512, b"\0")
+        info.size = len(block)
+        info.pax_headers = {"GNU.sparse.major": "1", "GNU.sparse.minor": "0", "GNU.sparse.name": name,
+                            "GNU.sparse.realsize": str(real_size)}
+        tar.addfile(info, io.BytesIO(block))
+    return out.getvalue()
+
+
+def test_a_failed_package_with_a_huge_claimed_member_is_cleared_without_opening_it(run_env, key, monkeypatch):
+    env = run_env
+    pid = packages.receive(env, sparse_tar("big.bin", 300 * 1024 * 1024))["id"]
+    other = packages.receive(env, tar_of({"MANIFEST.json": b"{}", "unrelated.txt": b"small"}))["id"]
+    reads = []
+    real = tarfile.ExFileObject.read
+    monkeypatch.setattr(tarfile.ExFileObject, "read", lambda self, *a: (reads.append(a), real(self, *a))[1])
+    erase(env, key, **scope_of(env))
+    assert not any(a == () or (a and a[0] is None) or (a and a[0] > 1 << 20) for a in reads)  # never read whole
+    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
+    assert now[pid] == b"" and now[other] != b""
+
+
+def test_an_unrelated_file_is_not_taken_for_a_copy_and_not_changed(run_env, key, tmp_path):
+    erase(run_env, key, **scope_of(run_env))
+    chain_line = erasure.record_line(run_env, run_env.execute("SELECT id FROM erasure").fetchone()[0])
+    cut = json.dumps(chain_line, sort_keys=True, separators=(",", ":"))[:40]
+    for name, content in (("secrets", b"TOKEN=abc"), ("number", b"123"), ("text", b"hello\nworld"),
+                          ("not a prefix", cut.replace("{", "[", 1).encode())):
+        path = tmp_path / name.replace(" ", "-")
+        path.write_bytes(content)
+        path.chmod(0o600)
+        with pytest.raises(ValueError):
+            erasure.sync_external(run_env, path)
+        assert path.read_bytes() == content, name
+    path = tmp_path / "torn"  # a real start of the next record is repaired
+    path.write_bytes(cut.encode())
+    path.chmod(0o600)
+    assert erasure.sync_external(run_env, path) == 1
+    assert erasure.external_records(path) == [chain_line]

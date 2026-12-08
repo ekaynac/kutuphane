@@ -1206,7 +1206,7 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   answer that used the passages (the question of the asker stays), a received package (it keeps `MANIFEST.json` and
   `MANIFEST.sig`, and a package that waited for approval is rejected), the skill front matter and scan findings of an
   erased `SKILL.md`, and the free note of kept runbook feedback. A received package that failed verification has no
-  manifest: `run` reads its tar and clears it when an erased file is in it anywhere (a member of any name, data after the end of the archive, a tar inside a member), when it holds data that the tar reader does not read, or when it cannot be read as a tar. A very short erased file can match by chance: such a package is cleared too. Every touched row gets the
+  manifest: `run` reads its tar and clears it when an erased file is in it anywhere (a member of any name, data after the end of the archive, a tar inside a member), when it holds data that the tar reader does not read, when a member is sparse or claims more bytes than the package holds (such a member is not opened), or when it cannot be read as a tar. A very short erased file can match by chance: such a package is cleared too. Every touched row gets the
   `erasure` mark.
 - **What stays:** the ids, the content hashes (digest, `nt_…` ids, answer and package hashes), the file names and
   paths in manifests and in the access log, the rights, origin and acceptance records, and the question of a stored
