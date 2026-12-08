@@ -188,6 +188,10 @@ def _content(payload) -> str:
 def _store(conn, actor: Actor, question: str, status: str, body, cited, sources, model,
            stage: retrieval.Status) -> dict:
     answer_id = uuid.uuid4().hex
+    # D89: a passage that an erasure removed since it was read cannot be the source of a stored answer. The check
+    # takes the erasure lock, so a run that commits later waits for this transaction and its own check sees the answer.
+    if sources and (erased := erasure.sources_erased(conn, sources)):
+        raise gate.Erased(erased)
     books = sorted({s["book"] for s in sources})
     conn.execute("INSERT INTO answer (id, correlation_id, principal, on_behalf_of, question, status, body, citations, "
                  "sources, source_books, model, retrieval) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",

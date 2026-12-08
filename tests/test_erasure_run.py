@@ -1,0 +1,623 @@
+"""D89 (#271, S3): `erase run` for files, digests, versions, answers and imports. N1-N5 and N12 end to end through the run
+(not by hand-made marks), N6 no residue, N8 the record holds no content, N9 no key, N10 consistency and races."""
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tarfile
+import threading
+import time
+
+import psycopg
+import pytest
+
+from conftest import TEST_DSN_ENV, licensed
+from kutuphane import answers, authz, catalog, cli, erasure, gate, jobs, packages, profiles, search, server, signing
+from kutuphane import db as dbmod
+from kutuphane.gate import Actor
+from kutuphane.source import read_source
+from test_answers import fake  # noqa: F401 (a fixture)
+from test_erasure import CURATOR, POLICY, digest_of, new_key, owner, tables_state, tar_of  # noqa: F401
+from test_erasure import _scripts, FEEDBACK_TABLE, chain, key, owner_cli  # noqa: F401 (key, owner_cli: fixtures)
+from test_erasure_readers import POLICY_FILE, QUESTION, RUNBOOK, add_vectors, blocked_while_locked, content_id, passage
+from test_erasure_readers import stored_answer
+from test_notes import J, LOCAL, U, env, handle, mcp, propose  # noqa: F401 (env is a fixture)
+
+BY = CURATOR
+NEEDLE = "Mavisehir"
+
+
+def dsn():
+    return os.environ[TEST_DSN_ENV]
+
+
+@pytest.fixture
+def run_env(env):
+    authz.grant(env, "book:kitap", "curate", BY)
+    return env
+
+
+def scope_of(conn, path=RUNBOOK):
+    return {"files": [f"kitap/{path}@{content_id(conn)}"]}
+
+
+def erase(conn, key, *, plan=None, basis="kvkk_m7", request_ref="TICKET-1", by=BY, **scope):
+    plan = plan or erasure.plan(conn, by=by, **scope)["plan_digest"]
+    return erasure.run(conn, key, by=by, plan_digest=plan, basis=basis, request_ref=request_ref, **scope)
+
+
+# --- N1-N5, N12 through `erase run` ------------------------------------------------------------------------------
+
+def test_a_run_removes_a_file_from_search_citations_and_the_file_list(run_env, key):
+    env = run_env
+    add_vectors(env, RUNBOOK)
+    vector = search.QueryVector("m", [0.1] * 1024)
+    assert RUNBOOK in {h.citation.path for h in search.search(env, Actor(U), "doğrulanmış yedeği", vector=vector)}
+    gone, live = passage(env, RUNBOOK), passage(env, POLICY_FILE)
+    digest = digest_of(env, "kitap", RUNBOOK)
+    out = erase(env, key, **scope_of(env))
+    assert out["changed"] and out["erasure"].startswith("er_") and out["vacuum"] == "ok"
+    assert out["counts"]["blob"] == 1 and out["counts"]["chunk"] >= 1 and out["counts"]["chunk_vector"] >= 1
+    for query in ("doğrulanmış yedeği", "bakım kipine"):
+        assert RUNBOOK not in {h.citation.path for h in search.search(env, Actor(U), query, vector=vector)}
+    assert POLICY_FILE in {h.citation.path for h in search.search(env, Actor(U), "erişim kayıtları", vector=vector)}
+    with pytest.raises(gate.Erased) as caught:
+        server.op_citation(dsn(), Actor(U), gone)
+    assert caught.value.erasure == out["erasure"]
+    assert server.op_citation(dsn(), Actor(U), live)  # a file that stayed is read as before
+    with pytest.raises(gate.Erased):
+        server.op_file(dsn(), Actor(U), "kitap", content_id(env), RUNBOOK)
+    entry = {f["path"]: f for f in server.op_book_files(dsn(), Actor(U), "kitap")["files"]}[RUNBOOK]
+    assert entry["erased"] is True and entry["passages"] == 0
+    assert env.execute("SELECT count(*) FROM blob WHERE sha256 = %s", (digest,)).fetchone()[0] == 0
+    assert env.execute("SELECT count(*) FROM chunk_vector WHERE path = %s", (RUNBOOK,)).fetchone()[0] == 0
+    assert env.execute("SELECT count(*) FROM chunk WHERE path = %s AND erasure IS NULL", (RUNBOOK,)).fetchone()[0] == 0
+    assert env.execute("SELECT kind, ref FROM erasure_item").fetchall() == [("digest", digest)]
+    assert erasure.verify(env, key.public_key())["ok"]
+
+
+def test_a_run_clears_an_answer_that_used_the_file_and_the_job_result_with_it(run_env, key, fake):
+    env = run_env
+    aid = stored_answer(env, fake)
+    out = erase(env, key, **scope_of(env, POLICY_FILE))
+    assert out["counts"]["answer"] == 1
+    shown = answers.reopen(env, Actor(U), aid)
+    assert shown["body"] is None and shown["question"] == QUESTION and shown["erased"]["erasure"] == out["erasure"]
+    assert shown["evidence"][0]["text"] is None
+    assert env.execute("SELECT body, erasure IS NOT NULL FROM answer WHERE id = %s", (aid,)).fetchone() == (None, True)
+    (item,) = env.execute("SELECT sha256 FROM erasure_item WHERE kind = 'answer'").fetchone()
+    assert item is not None and len(bytes(item)) == 32  # the hash of the erased body stays (decision 3)
+
+
+def test_an_answer_can_be_named_on_its_own(run_env, key, fake):
+    aid = stored_answer(run_env, fake)
+    out = erase(run_env, key, answers=[aid])
+    assert out["counts"]["answer"] == 1 and out["counts"]["chunk"] == 0
+    assert run_env.execute("SELECT body FROM answer WHERE id = %s", (aid,)).fetchone() == (None,)
+
+
+def test_nothing_comes_back_after_a_run(run_env, key, okf_dir, tmp_path):
+    env = run_env
+    digest = digest_of(env, "kitap", RUNBOOK)
+    out = erase(env, key, **scope_of(env))
+    with pytest.raises(ValueError, match=rf"{RUNBOOK}.*erased \({out['erasure']}\)"):  # ingest
+        catalog.publish(env, book="neu", title="neu", files=read_source(licensed(okf_dir)), policy=LOCAL,
+                        profile=profiles.spec("chunked"))
+    assert env.execute("SELECT count(*) FROM blob WHERE sha256 = %s", (digest,)).fetchone()[0] == 0
+    with pytest.raises(ValueError, match=r"1 file\(s\) erased"):  # export
+        packages.export(env, "kitap", new_key(tmp_path / "e.pem"))
+
+
+def test_a_received_package_with_the_erased_file_is_not_kept(run_env, key, tmp_path):
+    env = run_env
+    info = signing.generate(tmp_path / "pkg.key")
+    private = signing.load_private(tmp_path / "pkg.key")
+    packages.trust(env, open(info["public_key"], "rb").read(), expected_fingerprint=info["fingerprint"], name="A",
+                   by="user:admin")
+    package = packages.export(env, "kitap", private)
+    out = erase(env, key, **scope_of(env))
+    got = packages.receive(env, package)
+    assert got["status"] == "rejected" and f"erased ({out['erasure']})" in got["reasons"][0]
+    assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (got["id"],)).fetchone()[0]) == b""
+
+
+def test_a_run_needs_curate_on_every_touched_book_and_changes_nothing_otherwise(env, key, okf_dir):
+    catalog.publish(env, book="zweit", title="zweit", files=read_source(licensed(okf_dir)), policy=LOCAL,
+                    profile=profiles.spec("chunked"))
+    authz.grant(env, "book:kitap", "curate", BY)
+    digest = digest_of(env, "kitap", RUNBOOK)
+    before = tables_state(env)
+    with pytest.raises(PermissionError) as refused:
+        erasure.run(env, key, by=BY, plan_digest="0" * 64, basis="kvkk_m7", request_ref="T-1", digests=[digest])
+    assert "zweit" not in str(refused.value) and "kitap" not in str(refused.value)
+    for by in ("agent:kobra-7", "role:ekip#member", "ayse"):
+        with pytest.raises(ValueError, match="person"):
+            erasure.run(env, key, by=by, plan_digest="0" * 64, basis="kvkk_m7", request_ref="T-1", digests=[digest])
+    assert tables_state(env) == before
+
+
+# --- N6: no residue ------------------------------------------------------------------------------------------------
+
+JSONL_LINE = '{"note": "%s protokolü ikinci madde ve uzun bir açıklama metni burada"}\n'
+SKILL = "---\nname: ozet\ndescription: %s özeti çıkarır\n---\nBody of the skill about %s.\n"
+
+
+@pytest.fixture
+def secret_book(conn, tmp_path):
+    """A book whose every kind of file holds the needle: markdown, a JSONL record, a skill, a binary-ish text."""
+    src = tmp_path / "gizli"
+    (src / "skills" / "ozet").mkdir(parents=True)
+    (src / "notlar.md").write_text(f"# Notlar\n\nBu belge {NEEDLE} sakininin kişisel verisini içerir. {NEEDLE.lower()}\n")
+    (src / "kayit.jsonl").write_text((JSONL_LINE % NEEDLE) + (JSONL_LINE % NEEDLE.lower()))
+    (src / "skills" / "ozet" / "SKILL.md").write_text(SKILL % (NEEDLE, NEEDLE))
+    (src / "diger.md").write_text("# Diğer\n\nBunda kişisel veri yok; yalnızca bir yedek politikası var.\n")
+    catalog.publish(conn, book="gizli", title="gizli", files=read_source(licensed(src)), policy=POLICY,
+                    profile=profiles.spec("chunked"))
+    authz.grant(conn, "book:gizli", "read", U)
+    authz.grant(conn, "book:gizli", "curate", BY)
+    return conn
+
+
+def residue(conn, needle=NEEDLE) -> dict[str, int]:
+    """{table.column: rows holding the needle} over every text, bytea, jsonb, json, tsvector and array column."""
+    found = {}
+    cols = conn.execute("SELECT table_name, column_name, data_type FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND data_type IN ('text', 'character varying', 'bytea', "
+                        "'jsonb', 'json', 'tsvector', 'ARRAY', 'USER-DEFINED') ORDER BY 1, 2").fetchall()
+    for table, column, kind in cols:
+        if kind == "USER-DEFINED" and column not in ("tsv",):
+            continue
+        test = ("position(convert_to(%(n)s, 'UTF8') in {c}) > 0 OR position(convert_to(lower(%(n)s), 'UTF8') in {c}) > 0"
+                if kind == "bytea" else "{c}::text ILIKE '%%' || %(n)s || '%%'")
+        count = conn.execute(f'SELECT count(*) FROM "{table}" WHERE ' + test.format(c=f'"{column}"'),
+                             {"n": needle}).fetchone()[0]
+        if count:
+            found[f"{table}.{column}"] = count
+    return found
+
+
+def dump_text(conn) -> str:
+    """A plain dump of the data of every table: `pg_dump` when it can read this server, else COPY of each table."""
+    if exe := shutil.which("pg_dump"):
+        done = subprocess.run([exe, "--data-only", "--no-owner", dsn()], capture_output=True, text=True)
+        if done.returncode == 0:
+            return done.stdout
+    parts = []
+    for (table,) in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").fetchall():
+        with conn.cursor().copy(f'COPY "{table}" TO STDOUT') as copy:
+            parts.extend(bytes(chunk).decode("utf-8", "replace") for chunk in copy)
+    return "".join(parts)
+
+
+def holds(text: str, needle=NEEDLE) -> int:
+    hexed = needle.encode().hex(), needle.lower().encode().hex()
+    return sum(text.count(n) for n in (needle, needle.lower(), *hexed, *(h.upper() for h in hexed)))
+
+
+def test_no_residue_in_any_column_or_in_a_dump(secret_book, key, fake, tmp_path):
+    env = secret_book
+    fake.reply = f"{NEEDLE} bilgisi belgede yer alır [1]."
+    result = answers.ask(env, fake.bridge(), Actor(U), f"{NEEDLE} sakini hakkında ne yazıyor?", model="qwen")
+    assert result["status"] == "answered"
+    # a package that failed verification keeps its bytes (no manifest to find it by) and a received one keeps a copy
+    info = signing.generate(tmp_path / "pkg.key")
+    private = signing.load_private(tmp_path / "pkg.key")
+    packages.trust(env, open(info["public_key"], "rb").read(), expected_fingerprint=info["fingerprint"], name="A",
+                   by="user:admin")
+    package = packages.export(env, "gizli", private)
+    good = packages.receive(env, package)["id"]
+    broken = packages.receive(env, _tampered(package))
+    assert broken["status"] == "rejected" and env.execute(
+        "SELECT manifest IS NULL AND octet_length(package) > 0 FROM package_import WHERE id = %s", (broken["id"],)
+    ).fetchone() == (True,)
+    assert holds(dump_text(env)) and residue(env)  # the test sees the needle before the run
+    # the answer keeps the question of the asker, which is the asker's data (plan §2): the question has no needle here
+    env.execute("UPDATE answer SET question = 'bir soru'")
+    version = f"gizli@{content_id(env, 'gizli')}"
+    out = erase(env, key, versions=[version])
+    assert out["counts"]["package_import"] == 2 and out["counts"]["answer"] == 1
+    assert out["counts"]["skill_frontmatter"] == 1 and out["counts"]["record_value"] >= 1
+    assert residue(env) == {}, residue(env)
+    assert holds(dump_text(env)) == 0
+    states = dict(env.execute("SELECT id, status FROM package_import").fetchall())
+    assert states[good] == "rejected"  # a verified package of erased files can no longer be approved
+    assert erasure.verify(env, key.public_key())["ok"]
+
+
+def _tampered(package: bytes) -> bytes:
+    """The same package with a signature that does not verify: it is stored with all its bytes and no manifest."""
+    members = {}
+    with tarfile.open(fileobj=io.BytesIO(package)) as tar:
+        for m in tar:
+            members[m.name] = tar.extractfile(m).read()
+    members["MANIFEST.sig"] = b"B" * 86 + b"=="
+    return tar_of(members)
+
+
+# --- N8: the record holds no content -------------------------------------------------------------------------------
+
+def test_the_record_and_the_external_copy_hold_no_substring_of_the_erased_content(secret_book, key, fake, tmp_path):
+    env = secret_book
+    fake.reply = f"{NEEDLE} bilgisi belgede yer alır [1]."
+    answers.ask(env, fake.bridge(), Actor(U), f"{NEEDLE} sakini hakkında ne yazıyor?", model="qwen")
+    texts = [bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s", (d,)).fetchone()[0]).decode()
+             for d in (digest_of(env, "gizli", "notlar.md"), digest_of(env, "gizli", "kayit.jsonl"))]
+    texts.append(env.execute("SELECT body FROM answer").fetchone()[0])
+    external = tmp_path / "erasures.jsonl"
+    out = erase(env, key, versions=[f"gizli@{content_id(env, 'gizli')}"])
+    erasure.append_external(external, erasure.record_line(env, out["erasure"]))
+    everything = json.dumps(env.execute("SELECT to_jsonb(e) FROM erasure e").fetchall(), default=str) + \
+        json.dumps(env.execute("SELECT to_jsonb(i) FROM erasure_item i").fetchall(), default=str) + external.read_text()
+    assert NEEDLE.lower() not in everything.lower()
+    words = {w.strip(".,;:()[]{}\"'#").lower() for t in texts for w in t.split()}
+    leaked = sorted(w for w in words if len(w) >= 6 and w in everything.lower())
+    assert leaked == [], leaked
+
+
+@pytest.mark.parametrize("bad", ["Ayse Yilmaz", "ayse@example.com", "Ayşe", "x" * 81, "", "ticket 12", "a\nb"])
+def test_a_request_reference_is_a_ticket_number_and_not_a_name_or_free_text(run_env, key, bad):
+    digest = digest_of(run_env, "kitap", RUNBOOK)
+    plan = erasure.plan(run_env, by=BY, digests=[digest])["plan_digest"]
+    with pytest.raises(ValueError, match="request-ref"):
+        erasure.run(run_env, key, by=BY, plan_digest=plan, basis="kvkk_m7", request_ref=bad, digests=[digest])
+    assert run_env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 0
+
+
+def test_the_basis_is_one_of_the_fixed_codes(run_env, key):
+    digest = digest_of(run_env, "kitap", RUNBOOK)
+    plan = erasure.plan(run_env, by=BY, digests=[digest])["plan_digest"]
+    with pytest.raises(ValueError, match="basis"):
+        erasure.run(run_env, key, by=BY, plan_digest=plan, basis="because ayse asked", request_ref="T-1",
+                    digests=[digest])
+
+
+# --- N9: no key, no run --------------------------------------------------------------------------------------------
+
+def test_a_run_without_a_signing_key_is_refused_and_writes_nothing(run_env, owner_cli, monkeypatch, tmp_path, capsys):
+    env = run_env
+    digest = digest_of(env, "kitap", RUNBOOK)
+    plan = erasure.plan(env, by=BY, digests=[digest])["plan_digest"]
+    before = tables_state(env)
+    with pytest.raises(ValueError, match="signing key"):
+        erasure.run(env, None, by=BY, plan_digest=plan, basis="kvkk_m7", request_ref="T-1", digests=[digest])
+    argv = ["erase", "run", "--by", BY, "--digest", digest, "--plan", plan, "--basis", "kvkk_m7", "--request-ref", "T-1"]
+    monkeypatch.delenv(signing.KEY_ENV, raising=False)
+    assert cli.main(argv) == 2 and signing.KEY_ENV in capsys.readouterr().err
+    monkeypatch.setenv(signing.KEY_ENV, str(tmp_path / "missing.pem"))
+    assert cli.main(argv) == 2
+    assert tables_state(env) == before
+
+
+# --- N10: consistency ----------------------------------------------------------------------------------------------
+
+def test_the_same_plan_twice_changes_nothing_the_second_time(run_env, key):
+    env = run_env
+    scope = scope_of(env)
+    plan = erasure.plan(env, by=BY, **scope)["plan_digest"]
+    first = erase(env, key, plan=plan, **scope)
+    after = tables_state(env)
+    second = erase(env, key, plan=plan, request_ref="TICKET-2", **scope)
+    assert first["changed"] and not second["changed"] and second["erasure"] == first["erasure"]
+    assert tables_state(env) == after and env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 1
+    assert second["vacuum"] == "ok"
+
+
+def test_a_new_plan_over_what_is_already_erased_has_nothing_to_do(run_env, key):
+    scope = scope_of(run_env)
+    erase(run_env, key, **scope)
+    again = erase(run_env, key, **scope)  # a fresh plan now finds nothing new
+    assert not again["changed"] and again["erasure"] is None and run_env.execute(
+        "SELECT count(*) FROM erasure").fetchone()[0] == 1
+
+
+def test_a_second_run_of_a_wider_plan_erases_only_what_is_new(run_env, key):
+    erase(run_env, key, **scope_of(run_env))
+    out = erase(run_env, key, versions=[f"kitap@{content_id(run_env)}"])
+    assert out["changed"] and out["counts"]["digest"] == len(
+        run_env.execute("SELECT 1 FROM content_version v, jsonb_array_elements(v.manifest)").fetchall()) - 1
+    assert run_env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 2
+    assert erasure.verify(run_env, key.public_key())["ok"]
+
+
+def test_a_changed_plan_is_refused_and_nothing_is_erased(run_env, key, fake):
+    env = run_env
+    scope = scope_of(env, POLICY_FILE)
+    plan = erasure.plan(env, by=BY, **scope)["plan_digest"]
+    stored_answer(env, fake)  # an answer that used the file appears after the plan was read
+    before = tables_state(env)
+    with pytest.raises(ValueError, match="plan changed"):
+        erase(env, key, plan=plan, **scope)
+    assert tables_state(env) == before
+
+
+def test_an_open_ask_job_stops_the_run_until_it_ends(run_env, key):
+    env = run_env
+    scope = scope_of(env)
+    job, _ = jobs.submit(env, Actor(U), QUESTION, search.Scope())
+    before = tables_state(env)
+    with pytest.raises(ValueError, match="ask job"):
+        erase(env, key, **scope)
+    assert tables_state(env) == before
+    jobs.cancel(env, Actor(U), job["job_id"])
+    assert erase(env, key, **scope)["changed"]
+
+
+def test_an_ask_that_read_the_passage_before_the_run_cannot_store_its_answer_after_it(run_env, conn2, key, fake):
+    env = run_env
+    fake.reply = "Erişim kayıtları iki yıl saklanır [1]."
+    calls = []
+
+    def check():  # the second call is right before the answer is stored: the run commits in the other session
+        calls.append(1)
+        if len(calls) == 2:
+            erase(conn2, key, **scope_of(conn2, POLICY_FILE))
+    with pytest.raises(gate.Erased) as caught:
+        answers.ask(env, fake.bridge(), Actor(U), QUESTION, model="qwen", check=check)
+    assert caught.value.erasure == env.execute("SELECT id FROM erasure").fetchone()[0]
+    assert env.execute("SELECT count(*) FROM answer").fetchone()[0] == 0
+
+
+def test_a_job_that_read_the_passage_before_the_run_ends_failed_and_writes_no_answer(run_env, conn2, key, fake):
+    env = run_env
+    fake.reply = "Erişim kayıtları iki yıl saklanır [1]."
+    job, _ = jobs.submit(env, Actor(U), QUESTION, search.Scope())
+    claimed = jobs.claim(env)
+    calls = []
+
+    def ask(conn, actor, question, scope, check, commit):
+        def hook():
+            check()
+            calls.append(1)
+            if len(calls) == 2:  # the job is open now: the run is refused; cancel it as the operator would not, so
+                with pytest.raises(ValueError, match="ask job"):  # the run waits for it to end
+                    erase(conn2, key, **scope_of(conn2, POLICY_FILE))
+                env.execute("UPDATE ask_job SET lease_until = now() - interval '1 second' WHERE id = %s",
+                            (job["job_id"],))
+                erase(conn2, key, **scope_of(conn2, POLICY_FILE))  # its lease ended: the job cannot write any more
+        answers.ask(conn, fake.bridge(), actor, question, model="qwen", scope=scope, check=hook, commit=commit)
+    jobs.run(env, dsn(), claimed, ask, lambda exc: str(exc))
+    state = env.execute("SELECT status, answer_id FROM ask_job WHERE id = %s", (job["job_id"],)).fetchone()
+    assert state[0] == "failed" and state[1] is None
+    assert env.execute("SELECT count(*) FROM answer").fetchone()[0] == 0
+
+
+def test_an_ingest_that_raced_the_run_fails_at_its_own_commit(run_env, conn2, key, okf_dir, monkeypatch):
+    env = run_env
+    files = read_source(licensed(okf_dir))
+    monkeypatch.setattr(erasure, "of_digests", lambda *a: {})  # the check of the ingest ran before the run committed
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation, match="not stored again"):
+        with env.transaction():
+            catalog.publish(env, book="neu", title="neu", files=files, policy=LOCAL, profile=profiles.spec("chunked"))
+            monkeypatch.undo()
+            # the open ingest holds its rows, so the VACUUM (FULL) of the run would wait for it: the vacuum is a step of
+            # its own (the run waits for the transaction that touches the table, as it should)
+            monkeypatch.setattr(erasure, "_vacuum", lambda *a: "ok")
+            erase(conn2, key, **scope_of(conn2))
+    assert env.execute("SELECT count(*) FROM chunk WHERE book = 'neu'").fetchone()[0] == 0
+    assert env.execute("SELECT count(*) FROM blob WHERE sha256 = %s",
+                       (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0] == 0
+
+
+def test_a_run_waits_for_the_erasure_lock_and_a_blocked_run_still_sees_what_committed_meanwhile(run_env, conn2, key):
+    env = run_env
+    scope = scope_of(env)
+    plan = erasure.plan(env, by=BY, **scope)["plan_digest"]
+    assert blocked_while_locked(conn2, lambda: erase(env, key, plan=plan, **scope))
+    assert env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 1
+
+
+def test_two_runs_of_one_plan_at_the_same_time_erase_once(run_env, conn2, key):
+    env = run_env
+    scope = scope_of(env)
+    plan = erasure.plan(env, by=BY, **scope)["plan_digest"]
+    results, errors = [], []
+
+    def go(conn):
+        try:
+            results.append(erase(conn, key, plan=plan, **scope))
+        except Exception as exc:  # noqa: BLE001 (reported below)
+            errors.append(exc)
+    threads = [threading.Thread(target=go, args=(c,)) for c in (env, conn2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errors, errors
+    assert sorted(r["changed"] for r in results) == [False, True]
+    assert env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 1
+
+
+def test_a_stored_answer_check_waits_behind_a_run_in_progress(run_env, conn2, key):
+    sources = [{"book": "kitap", "content_id": content_id(run_env), "profile_id": "x", "path": POLICY_FILE,
+                "ordinal": 0}]
+    assert blocked_while_locked(conn2, lambda: erasure.sources_erased(run_env, sources))
+
+
+# --- rejected and received packages --------------------------------------------------------------------------------
+
+def test_a_verified_package_keeps_its_manifest_and_signature_and_loses_its_files(run_env, key, tmp_path):
+    env = run_env
+    info = signing.generate(tmp_path / "pkg.key")
+    private = signing.load_private(tmp_path / "pkg.key")
+    packages.trust(env, open(info["public_key"], "rb").read(), expected_fingerprint=info["fingerprint"], name="A",
+                   by="user:admin")
+    package = packages.export(env, "kitap", private)
+    pid = packages.receive(env, package)["id"]
+    out = erase(env, key, **scope_of(env))
+    assert out["counts"]["package_import"] == 1
+    status, kept, manifest, reasons, findings = env.execute(
+        "SELECT status, package, manifest, reasons, findings FROM package_import WHERE id = %s", (pid,)).fetchone()
+    members = packages._members(bytes(kept))
+    assert sorted(members) == ["MANIFEST.json", "MANIFEST.sig"] and status == "rejected" and findings == []
+    assert json.loads(members["MANIFEST.json"]) == manifest
+    assert reasons[-1] == f"erased ({out['erasure']})"
+    assert packages.manifest_sha256(bytes(kept))  # a signed act on the manifest still finds it
+    assert env.execute("SELECT sha256 FROM erasure_item WHERE kind = 'import'").fetchone()[0] is not None
+
+
+def test_a_package_that_failed_verification_has_its_bytes_cleared_too(run_env, key, tmp_path):
+    env = run_env
+    info = signing.generate(tmp_path / "pkg.key")
+    private = signing.load_private(tmp_path / "pkg.key")
+    broken = packages.receive(env, _tampered(packages.export(env, "kitap", private)))
+    unrelated = packages.receive(env, b"not a tar at all")
+    other = packages.receive(env, tar_of({"MANIFEST.json": b"{}", "content/x.md": b"nothing erased in here"}))
+    assert info and broken["status"] == other["status"] == "rejected"
+    kept = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
+    assert all(kept[i] for i in (broken["id"], unrelated["id"], other["id"]))
+    out = erase(env, key, **scope_of(env))
+    now = {r[0]: (bytes(r[1]), r[2]) for r in env.execute("SELECT id, package, erasure FROM package_import").fetchall()}
+    assert now[broken["id"]][0] == b"" and now[broken["id"]][1] is not None
+    assert now[unrelated["id"]][0] == b"" and now[unrelated["id"]][1] is not None  # unreadable: cleared, fail closed
+    assert now[other["id"]] == (kept[other["id"]], None)  # a readable package without erased bytes is left alone
+    assert out["counts"]["package_import"] == 2
+    assert env.execute("SELECT kind, count(*) FROM erasure_item GROUP BY 1 ORDER BY 1").fetchall() == [
+        ("digest", 1), ("import", 2)]
+
+
+# --- skills and kept feedback --------------------------------------------------------------------------------------
+
+def test_a_skill_file_clears_its_frontmatter_and_scan(secret_book, key):
+    env = secret_book
+    path = "skills/ozet/SKILL.md"
+    out = erase(env, key, files=[f"gizli/{path}@{content_id(env, 'gizli')}"])
+    assert out["counts"]["skill_frontmatter"] == 1
+    assert env.execute("SELECT skills, erasure IS NOT NULL FROM skill_frontmatter WHERE book = 'gizli'").fetchone() == (
+        {}, True)
+    assert env.execute("SELECT count(*) FROM skill_scan WHERE book = 'gizli' AND erasure IS NULL AND findings <> '[]'"
+                       ).fetchone()[0] == 0
+
+
+def test_kept_runbook_feedback_loses_its_note(conn, okf_dir, monkeypatch, key):
+    monkeypatch.setattr(erasure, "of_digests", lambda *a: {})  # publishes into a schema before 055: no erasure table yet
+    conn.execute("DROP SCHEMA public CASCADE")
+    conn.execute("CREATE SCHEMA public")
+    conn.execute("CREATE TABLE schema_migration (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
+    for script in _scripts():
+        if script.name >= "055":
+            break
+        conn.execute(script.read_text())
+        conn.execute("INSERT INTO schema_migration (name) VALUES (%s)", (script.name,))
+    catalog.publish(conn, book="alfa", title="alfa", files=read_source(okf_dir), policy=POLICY,
+                    profile=profiles.spec("chunked"))
+    content, = conn.execute("SELECT current_content FROM book WHERE slug = 'alfa'").fetchone()
+    conn.execute(FEEDBACK_TABLE)
+    conn.execute("INSERT INTO runbook_feedback (correlation_id, book, content_id, path, outcome, principal, note) "
+                 "VALUES ('c', 'alfa', %s, 'runbook/yedek-geri-yukleme.md', 'failed', 'user:x', 'secret remark')",
+                 (content,))
+    dbmod.migrate(conn)
+    authz.grant(conn, "book:alfa", "curate", BY)
+    out = erase(conn, key, files=[f"alfa/runbook/yedek-geri-yukleme.md@{content}"])
+    assert out["counts"]["runbook_feedback"] == 1
+    assert conn.execute("SELECT note, erasure IS NOT NULL, outcome FROM runbook_feedback").fetchone() == (
+        None, True, "failed")
+    assert residue(conn, "secret remark") == {}
+
+
+# --- notes arrive in S4 --------------------------------------------------------------------------------------------
+
+def test_a_plan_that_would_erase_a_note_is_refused_until_notes_are_supported(run_env, key):
+    env = run_env
+    authz.grant(env, f"book:{J}", "curate", BY)
+    ref = propose(env, mcp(), text="Retry loop hides timeouts", citations=[handle(env, "kitap")])["ref"]
+    scope = {"notes": [ref]}
+    before = tables_state(env)
+    with pytest.raises(ValueError, match="notes"):
+        erase(env, key, **scope)
+    assert tables_state(env) == before
+
+
+# --- the command ---------------------------------------------------------------------------------------------------
+
+def argv_of(plan, *extra, scope=None):
+    return ["erase", "run", "--by", BY, "--plan", plan, "--basis", "kvkk_m7", "--request-ref", "TICKET-7",
+            *(scope or []), *extra]
+
+
+def test_the_command_prints_the_record_and_the_counts_and_never_content(run_env, owner_cli, key, monkeypatch, tmp_path,
+                                                                        capsys):
+    env = run_env
+    monkeypatch.setenv(signing.KEY_ENV, str(tmp_path / "k.pem"))
+    scope = ["--file", f"kitap/{RUNBOOK}@{content_id(env)}"]
+    plan = erasure.plan(env, by=BY, files=scope[1:])["plan_digest"]
+    external = tmp_path / "erased.jsonl"
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real(fd))[1])
+    assert cli.main(argv_of(plan, "--append-to", str(external), scope=scope)) == 0
+    out = capsys.readouterr().out
+    rid = env.execute("SELECT id FROM erasure").fetchone()[0]
+    assert f"erasure: {rid}" in out and "vacuum: ok" in out and "chunk=" in out and "blob=1" in out
+    assert "doğrulanmış" not in out and NEEDLE not in out
+    assert stat.S_IMODE(external.stat().st_mode) == 0o600 and synced
+    (line,) = external.read_text().splitlines()
+    record = json.loads(line)
+    assert record["id"] == rid and record["ordered_by"] == BY and record["items"][0]["kind"] == "digest"
+    assert cli.main(argv_of(plan, "--append-to", str(external), scope=scope)) == 0  # the same plan again
+    out = capsys.readouterr().out
+    assert "already applied" in out and "nothing changed" in out and "vacuum: ok" in out
+    assert len(external.read_text().splitlines()) == 1
+    assert cli.main(["erase", "verify", "--external", str(external)]) == 0
+    assert json.loads(capsys.readouterr().out)["external"] == "ok"
+
+
+def test_the_command_writes_the_external_copy_that_a_failed_first_attempt_missed(run_env, owner_cli, key, monkeypatch,
+                                                                                 tmp_path, capsys):
+    env = run_env
+    monkeypatch.setenv(signing.KEY_ENV, str(tmp_path / "k.pem"))
+    scope = ["--file", f"kitap/{RUNBOOK}@{content_id(env)}"]
+    plan = erasure.plan(env, by=BY, files=scope[1:])["plan_digest"]
+    external = tmp_path / "erased.jsonl"
+    real = erasure.append_external
+    monkeypatch.setattr(erasure, "append_external", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    assert cli.main(argv_of(plan, "--append-to", str(external), scope=scope)) == 1
+    assert "external copy" in capsys.readouterr().err and env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 1
+    monkeypatch.setattr(erasure, "append_external", real)
+    assert cli.main(argv_of(plan, "--append-to", str(external), scope=scope)) == 0
+    assert len(external.read_text().splitlines()) == 1
+
+
+def test_an_unwritable_external_path_is_refused_before_anything_is_erased(run_env, owner_cli, key, monkeypatch, tmp_path,
+                                                                          capsys):
+    monkeypatch.setenv(signing.KEY_ENV, str(tmp_path / "k.pem"))
+    scope = ["--file", f"kitap/{RUNBOOK}@{content_id(run_env)}"]
+    plan = erasure.plan(run_env, by=BY, files=scope[1:])["plan_digest"]
+    assert cli.main(argv_of(plan, "--append-to", str(tmp_path / "nope" / "e.jsonl"), scope=scope)) == 2
+    assert run_env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 0
+
+
+def test_verify_finds_a_missing_tail_with_the_last_id_of_the_external_copy(conn, key, owner_cli, monkeypatch, tmp_path,
+                                                                           capsys):
+    monkeypatch.setenv(signing.KEY_ENV, str(tmp_path / "k.pem"))
+    chain(conn, key, 3)
+    external = tmp_path / "e.jsonl"
+    last = conn.execute("SELECT id FROM erasure ORDER BY seq DESC LIMIT 1").fetchone()[0]
+    erasure.append_external(external, erasure.record_line(conn, last))
+    assert erasure.verify(conn, key.public_key(), external_last=last)["ok"]
+    owner(conn, "DELETE FROM erasure_item WHERE erasure = (SELECT max(seq) FROM erasure)")
+    owner(conn, "DELETE FROM erasure WHERE seq = (SELECT max(seq) FROM erasure)")
+    assert erasure.verify(conn, key.public_key())["ok"]  # a cut chain is a valid chain: the limit of S1
+    cut = erasure.verify(conn, key.public_key(), external_last=last)
+    assert not cut["ok"] and cut["problem"].startswith("tail") and cut["first_bad_seq"] is None
+    assert cli.main(["erase", "verify", "--external", str(external)]) == 1
+    assert json.loads(capsys.readouterr().out)["problem"].startswith("tail")
+    external.write_text("not json\n")
+    assert cli.main(["erase", "verify", "--external", str(external)]) == 2
+    assert cli.main(["erase", "verify", "--external", str(tmp_path / "none.jsonl")]) == 2
+
+
+def test_the_external_copy_of_each_record_follows_the_one_before(run_env, key, tmp_path):
+    env = run_env
+    external = tmp_path / "e.jsonl"
+    for path in (RUNBOOK, POLICY_FILE):
+        out = erase(env, key, **scope_of(env, path))
+        erasure.append_external(external, erasure.record_line(env, out["erasure"]))
+    first, second = (json.loads(x) for x in external.read_text().splitlines())
+    assert second["prev"] == first["hash"] and first["prev"] == erasure.GENESIS.hex()
+    assert first["signer"] == signing.fingerprint(key.public_key()) and len(bytes.fromhex(first["signature"])) == 64
+    assert signing.verify(signing.raw_public(key.public_key()), bytes.fromhex(first["signature"]),
+                          bytes.fromhex(first["hash"]))
+    assert not erasure.append_external(external, erasure.record_line(env, first["id"]))  # already in the file
+    assert len(external.read_text().splitlines()) == 2

@@ -736,10 +736,43 @@ def cmd_erase_plan(conn, args) -> int:
 
 def cmd_erase_verify(conn, args) -> int:
     """D89: walk the chain of erasure records and check the signatures with the installation key
-    (KUTUPHANE_SIGNING_KEY). `--links-only` checks links and hashes alone, for a key that is lost (it says so)."""
-    result = erasure.verify(conn, None if args.links_only else signing.load_private().public_key())
+    (KUTUPHANE_SIGNING_KEY). `--links-only` checks links and hashes alone, for a key that is lost (it says so).
+    `--external FILE`: the last record of that copy must be in the chain."""
+    last = erasure.last_external_id(args.external) if args.external else None
+    result = erasure.verify(conn, None if args.links_only else signing.load_private().public_key(), last)
     _print(result)
     return 0 if result["ok"] else 1
+
+
+def cmd_erase_run(conn, args) -> int:
+    """D89: erase what the plan lists. Prints the record id and counts, never content. 3: `--by` lacks curate."""
+    key = signing.load_private()  # no key, no erasure: stops here with exit 2
+    target = Path(args.append_to) if args.append_to else None
+    if target is not None and not target.resolve().parent.is_dir():
+        raise ValueError(f"--append-to: the folder of {target} does not exist")
+    try:
+        out = erasure.run(conn, key, by=args.by, plan_digest=args.plan, basis=args.basis, request_ref=args.request_ref,
+                          digests=args.digest, files=args.file, versions=args.version, notes=args.note,
+                          answers=args.answer)
+    except PermissionError as exc:
+        print(f"denied: {exc}", file=sys.stderr)
+        return 3
+    print(f"erasure: {out['erasure'] or 'none'}")
+    print("status: " + ("erased" if out["changed"] else "already applied; nothing changed" if out["erasure"]
+                        else "nothing to erase: everything in this plan is already erased"))
+    if out["counts"]:
+        print("counts: " + ", ".join(f"{k}={v}" for k, v in sorted(out["counts"].items())))
+    print(f"vacuum: {out['vacuum']}")
+    code = 0 if out["vacuum"] == "ok" else 1
+    if target is not None and out["erasure"]:
+        try:
+            added = erasure.append_external(target, erasure.record_line(conn, out["erasure"]))
+        except (OSError, ValueError) as exc:
+            print(f"error: {out['erasure']} is in the database, but the external copy was not written: {exc}; run the "
+                  "same command again", file=sys.stderr)
+            return 1
+        print(f"external copy: {target} ({'appended' if added else 'already there'})")
+    return code
 
 
 def cmd_whoami(_conn, args) -> int:
@@ -1053,20 +1086,35 @@ def parser() -> argparse.ArgumentParser:
     sc.add_argument("--curator", required=True, help="user:<name>, who holds curate on the book")
     sc.add_argument("--reason", required=True)
     sc.set_defaults(fn=cmd_skill_clear, curator_db=True)
-    er = sub.add_parser("erase", help="legal erasure (D89; needs KUTUPHANE_CURATOR_DSN); `run` is not in this version")
+    er = sub.add_parser("erase", help="legal erasure (D89; needs KUTUPHANE_CURATOR_DSN)")
     ersub = er.add_subparsers(dest="erase_cmd", required=True)
+
+    def scope_flags(p):
+        p.add_argument("--by", required=True, help="user:<name>, the person who orders the erasure")
+        p.add_argument("--digest", action="append", default=[], help="a file digest (sha256, hex); repeatable")
+        p.add_argument("--file", action="append", default=[], help="<book>/<path>@<content_id>; repeatable")
+        p.add_argument("--version", action="append", default=[], help="<book>@<content_id>; repeatable")
+        p.add_argument("--note", action="append", default=[], help="<book>@nt_<64 hex>; repeatable")
+        p.add_argument("--answer", action="append", default=[], help="a stored answer id; repeatable")
     ep = ersub.add_parser("plan", help="what an erasure would remove: counts, digests, ids; writes nothing, shows no "
                                        "content. --by needs curate on every book it touches")
-    ep.add_argument("--by", required=True, help="user:<name>, the person who orders the erasure")
-    ep.add_argument("--digest", action="append", default=[], help="a file digest (sha256, hex); repeatable")
-    ep.add_argument("--file", action="append", default=[], help="<book>/<path>@<content_id>; repeatable")
-    ep.add_argument("--version", action="append", default=[], help="<book>@<content_id>; repeatable")
-    ep.add_argument("--note", action="append", default=[], help="<book>@nt_<64 hex>; repeatable")
-    ep.add_argument("--answer", action="append", default=[], help="a stored answer id; repeatable")
+    scope_flags(ep)
     ep.set_defaults(fn=cmd_erase_plan, curator_db=True)
+    er_run = ersub.add_parser("run", help="erase what a plan lists (the same scope flags, and its --plan digest); "
+                                          "irreversible; needs KUTUPHANE_SIGNING_KEY")
+    scope_flags(er_run)
+    er_run.add_argument("--plan", required=True, help="the plan_digest that `erase plan` printed for this scope")
+    er_run.add_argument("--basis", required=True, choices=erasure.BASES, help="the legal basis, a fixed code")
+    er_run.add_argument("--request-ref", required=True, help="a ticket or file number (letters, digits . _ : / # -); "
+                                                             "never a name or free text")
+    er_run.add_argument("--append-to", help="also append the record to this JSONL (created 0600, fsync); keep it "
+                                            "apart from the backups")
+    er_run.set_defaults(fn=cmd_erase_run, curator_db=True)
     ev = ersub.add_parser("verify", help="check the chain of erasure records: hashes and signatures; exit 1 if broken")
     ev.add_argument("--links-only", action="store_true",
                     help="check links and hashes, not the signatures (the installation key is lost); says so")
+    ev.add_argument("--external", help="the external JSONL of `erase run --append-to`: its last record must be in "
+                                       "the chain, else a tail was cut (exit 1)")
     ev.set_defaults(fn=cmd_erase_verify, curator_db=True)
     cu = sub.add_parser("curator", help="curator web: passkeys and acts (docs/25; needs KUTUPHANE_CURATOR_DSN)")
     cusub = cu.add_subparsers(dest="curator_cmd", required=True)
