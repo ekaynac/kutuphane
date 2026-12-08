@@ -1,0 +1,102 @@
+-- D89 (#271, S1): legal erasure. The record of an erasure is append-only and hash-chained; it holds ids and hashes,
+-- never erased content, a name or free text. Additive: every column is new and null, so earlier code runs on.
+-- `prev` is 32 zero bytes for the first record. hash = sha256(prev || canonical body); id = 'er_' + hex(hash);
+-- signature = the installation key's Ed25519 signature over hash; signer = its fingerprint.
+CREATE TABLE erasure (
+    seq         bigint PRIMARY KEY DEFAULT nextval('memory_seq'),
+    id          text NOT NULL UNIQUE,
+    at          timestamptz NOT NULL,
+    ordered_by  text NOT NULL CHECK (ordered_by LIKE 'user:%'),
+    basis       text NOT NULL CHECK (basis IN ('kvkk_m7', 'gdpr_17', 'court_order', 'contract', 'other')),
+    request_ref text NOT NULL CHECK (request_ref ~ '^[A-Za-z0-9._:/#-]{1,80}$'),  -- a ticket number, never a name
+    summary     jsonb NOT NULL CHECK (jsonb_typeof(summary) = 'object'),         -- counts and kinds only
+    prev        bytea NOT NULL CHECK (octet_length(prev) = 32),
+    hash        bytea NOT NULL CHECK (octet_length(hash) = 32),
+    signer      text NOT NULL,
+    signature   bytea NOT NULL CHECK (octet_length(signature) = 64),
+    CHECK (id = 'er_' || encode(hash, 'hex'))
+);
+
+-- What an erasure removed: the block list for re-entry and the list to apply again after a restore.
+-- ref: the digest (digest), the note id nt_… (note), the answer id (answer), the import id (import).
+-- sha256: the hash of the erased content where ref is not one itself (answer body, import package).
+CREATE TABLE erasure_item (
+    erasure bigint NOT NULL REFERENCES erasure(seq),
+    kind    text NOT NULL CHECK (kind IN ('digest', 'note', 'answer', 'import')),
+    ref     text NOT NULL,
+    sha256  bytea CHECK (octet_length(sha256) = 32),
+    PRIMARY KEY (kind, ref)
+);
+CREATE INDEX erasure_item_erasure ON erasure_item (erasure);
+
+CREATE FUNCTION erasure_append_only() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    RAISE EXCEPTION '% is append-only (D89)', TG_TABLE_NAME;
+END $$;
+CREATE TRIGGER erasure_append_only BEFORE UPDATE OR DELETE ON erasure
+    FOR EACH ROW EXECUTE FUNCTION erasure_append_only();
+CREATE TRIGGER erasure_append_only_truncate BEFORE TRUNCATE ON erasure
+    FOR EACH STATEMENT EXECUTE FUNCTION erasure_append_only();
+CREATE TRIGGER erasure_item_append_only BEFORE UPDATE OR DELETE ON erasure_item
+    FOR EACH ROW EXECUTE FUNCTION erasure_append_only();
+CREATE TRIGGER erasure_item_append_only_truncate BEFORE TRUNCATE ON erasure_item
+    FOR EACH STATEMENT EXECUTE FUNCTION erasure_append_only();
+
+-- A row whose content an erasure replaced carries its erasure in `erasure`. A marked row is never changed or deleted,
+-- and the mark is set only by an UPDATE that clears the content of the row (never on insert, never on a row that
+-- keeps its content). A safety net, not the trust boundary: the owner can disable it, and the chain shows that.
+CREATE FUNCTION erasure_mark_guard() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    cleared boolean := false;
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        RAISE EXCEPTION 'a % row is not born erased (D89)', TG_TABLE_NAME;
+    END IF;
+    IF OLD.erasure IS NOT NULL THEN
+        RAISE EXCEPTION 'an erased % row is never changed or removed (D89)', TG_TABLE_NAME;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    IF TG_TABLE_NAME = 'chunk' THEN
+        cleared := NEW.text = '' AND NEW.tsv = ''::tsvector;
+    ELSIF TG_TABLE_NAME = 'note' THEN
+        cleared := NEW.body = '[erased]' AND NEW.tsv IS NULL AND NOT NEW.search AND NOT NEW.ai_input
+                   AND NEW.options IS NULL AND NEW.choice IS NULL;
+    ELSIF TG_TABLE_NAME = 'answer' THEN
+        cleared := NEW.body IS NULL;
+    ELSIF TG_TABLE_NAME = 'package_import' THEN
+        cleared := octet_length(NEW.package) < octet_length(OLD.package) AND NEW.findings = '[]'::jsonb;
+    ELSIF TG_TABLE_NAME = 'skill_frontmatter' THEN
+        cleared := NEW.skills = '{}'::jsonb;
+    ELSIF TG_TABLE_NAME = 'skill_scan' THEN
+        cleared := NEW.findings = '[]'::jsonb;
+    ELSIF TG_TABLE_NAME = 'runbook_feedback' THEN
+        cleared := NEW.note IS NULL;
+    END IF;
+    IF NOT cleared THEN
+        RAISE EXCEPTION 'the erasure mark of a % row is set only while its content is cleared (D89)', TG_TABLE_NAME;
+    END IF;
+    RETURN NEW;
+END $$;
+
+DO $$
+DECLARE
+    t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['chunk', 'note', 'answer', 'package_import', 'skill_frontmatter', 'skill_scan',
+                             'runbook_feedback'] LOOP
+        -- runbook_feedback is dropped when empty (047); an installation that kept feedback keeps its table.
+        CONTINUE WHEN to_regclass(t) IS NULL;
+        EXECUTE format('ALTER TABLE %I ADD COLUMN erasure bigint REFERENCES erasure(seq)', t);
+        EXECUTE format('CREATE TRIGGER erasure_mark_insert BEFORE INSERT ON %I FOR EACH ROW '
+                       'WHEN (NEW.erasure IS NOT NULL) EXECUTE FUNCTION erasure_mark_guard()', t);
+        EXECUTE format('CREATE TRIGGER erasure_mark_update BEFORE UPDATE ON %I FOR EACH ROW '
+                       'WHEN (OLD.erasure IS NOT NULL OR NEW.erasure IS NOT NULL) '
+                       'EXECUTE FUNCTION erasure_mark_guard()', t);
+        EXECUTE format('CREATE TRIGGER erasure_mark_delete BEFORE DELETE ON %I FOR EACH ROW '
+                       'WHEN (OLD.erasure IS NOT NULL) EXECUTE FUNCTION erasure_mark_guard()', t);
+    END LOOP;
+END $$;

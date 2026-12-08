@@ -8,6 +8,7 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+- Added (#271, D89): `kutuphane erase plan` shows what a legal erasure would remove (counts, digests, ids, `(book, version, path)`, `review` and `unresolved` lists, a plan digest) and writes nothing; `kutuphane erase verify` checks the chain of erasure records. Both need `KUTUPHANE_CURATOR_DSN`; `--by` must be a person with `curate` on every book the erasure touches. Migration 055 adds the append-only erasure record and nullable `erasure` marker columns; after `kutuphane migrate`, run `deploy/db-roles.sql` again. `erase run` is not in this version, so nothing is erased yet.
 - Design and research: decision D89 (#271) plans legal erasure (KVKK art. 7, GDPR art. 17): a person may order it with `kutuphane erase`, and it will replace the bytes of an item with a marker. SCOPE.md is v1.2: C5 has this one exception. The command is not in this version.
 - Consumers: no change for nöbetçi-mcp, harness sessions (kutuphane-memory) and InfraMedic: no MCP tool, HTTP route, result shape or error text changes.
 

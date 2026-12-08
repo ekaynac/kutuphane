@@ -1136,11 +1136,47 @@ To withdraw a file from a book, send a package (or `ingest` a folder) without it
   (`read_document`, `GET /v1/files/{book}/{content_id}/{path}`) and open an old citation handle
   (`open_citation`).
 
-Kütüphane cannot erase content in this version. Legal erasure is planned in D89 and will arrive with
-`kutuphane erase`. Until then, if a published file holds personal data or a secret,
-withdraw it as above, and stop the old-version reads: publish the remaining files to a new book, grant `read` on
-the new book, and revoke every grant on the old book (`kutuphane revoke`). The bytes stay in the database. Rotate
-a leaked secret at its source.
+Withdrawing does not erase. For a legal erasure (KVKK art. 7, GDPR art. 17), read the next section.
+
+### Legal erasure (D89, #271)
+
+A person can order the erasure of a file, a version, a note or a stored answer. Kütüphane then replaces the content
+with a marker, keeps the ids, hashes, rights, origin and acceptance records, and writes an append-only, signed record
+that holds no erased content. **This version has the two read-only commands `erase plan` and `erase verify`.
+`erase run`, which erases, arrives in a later version.** Until then, if a published file holds personal data or a secret,
+withdraw it as above and stop the old-version reads: publish the remaining files to a new book, grant `read` on the
+new book, and revoke every grant on the old book (`kutuphane revoke`). The bytes stay in the database. Rotate a
+leaked secret at its source.
+
+Only the owner credential runs `erase` (`KUTUPHANE_CURATOR_DSN`). There is no MCP tool, HTTP route or curator page for it.
+
+```bash
+export KUTUPHANE_CURATOR_DSN=…
+kutuphane erase plan --by user:ayse --digest <sha256>
+kutuphane erase plan --by user:ayse --file <book>/<path>@<content_id> --note <book>@nt_<hex> --answer <id>
+kutuphane erase verify
+```
+
+- `--by` is a person (`user:<name>`). `agent:` and `role:` are refused. The person must hold `curate` on **every** book
+  that the erasure touches. A file digest can be in many books, and a note derived from a passage lives in its own
+  journal. If one of these books lacks the right, the plan is refused with exit code 3, and the refusal does not name
+  the book. Ask the owner to grant `curate` on all of them, or let a person who holds it order the erasure.
+- The scopes are: `--digest` (a file digest: every book and version that lists it), `--file` (the digest of one file),
+  `--version` (every file digest of a version), `--note` and `--answer`. Each can be repeated.
+- `plan` writes nothing and shows no content. It prints counts per table, the digests, the `(book, content_id, path)`
+  list, the notes (a note derived from an erased passage, directly or through other notes, is erased whole), the
+  answers that used the passages, the package imports, and a `plan_digest`: the SHA-256 of the plan.
+- `review` lists the notes that only cite or link an erased passage. They stay, and the person decides on each.
+  `unresolved` lists what Kütüphane cannot reach or cannot see: reads that delivered the files, packages that this
+  installation signed for these books (copies outside the database), notes in books without `curate`, and received
+  packages whose files it cannot read. `warnings` shows a version that is the current one of its book: publish a
+  version without the file first.
+- `verify` walks the chain of erasure records: each record must link to the one before, give its hash and carry a valid
+  signature of the installation key (`KUTUPHANE_SIGNING_KEY`, the key of the packages). It prints `ok` or the first
+  `first_bad_seq`, and exits 1 when the chain is broken. Without the key it checks links and hashes only and says so.
+  The database refuses to change or delete a record; the owner can still switch that off, and `verify` finds it.
+
+The erasure does not reach backups, packages that were sent out earlier, model providers or LLMDAP.
 
 ## 11. Audit and logs
 
@@ -1315,5 +1351,5 @@ with a warning that names the package that is not public.
 | [7](#7-curation) | `note standing`, `note rollback`, `note expire`, `curator enroll`, `curator passkeys`, `curator revoke-passkey`, `curator end-sessions`, `curator cancel-enrollment`, `curator verify-acts`, `curator queue`, `curator report`, `curator web` ([install](install.md#curator-web)) |
 | [8](#8-outcomes-and-decision-export) | `decisions export` |
 | [9](#9-code-repositories) | `repo add`, `repo remove` |
-| [10](#10-packages) | `export`, `pack`, `receive`, `imports`, `approve-import`, `reject-import` |
+| [10](#10-packages) | `export`, `pack`, `receive`, `imports`, `approve-import`, `reject-import`, `erase plan`, `erase verify` |
 | [11](#11-audit-and-logs) | `whoami`, `explain` |

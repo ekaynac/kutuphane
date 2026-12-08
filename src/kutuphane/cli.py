@@ -14,7 +14,7 @@ import itertools
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import (answers, audit, authz, catalog, coderepo, curatorqueue, datascan, db, decisions, devauth, gate,
+from . import (answers, audit, authz, catalog, coderepo, curatorqueue, datascan, db, decisions, devauth, erasure, gate,
                gitorigin, identity, journalexport, kstd, llmdap, noteimport, notes, packageacts, packages, passagemap,
                passkey, profiles, quotes, search, retrieval, signing, skillscan, usepolicy, vectors)
 from .policy import EGRESS, PROTECTION_M1, SENSITIVITY, make_policy
@@ -723,6 +723,25 @@ def cmd_curator_web(_conn, args) -> int:
     return 0
 
 
+def cmd_erase_plan(conn, args) -> int:
+    """D89: the plan of a legal erasure. Read only; shows counts, digests, ids and paths, never content."""
+    try:
+        _print(erasure.plan(conn, by=args.by, digests=args.digest, files=args.file, versions=args.version,
+                            notes=args.note, answers=args.answer))
+    except PermissionError as exc:
+        print(f"denied: {exc}", file=sys.stderr)
+        return 3
+    return 0
+
+
+def cmd_erase_verify(conn, _args) -> int:
+    """D89: walk the chain of erasure records. Signatures are checked with the installation key, when it is set."""
+    public = signing.load_private().public_key() if os.environ.get(signing.KEY_ENV) else None
+    result = erasure.verify(conn, public)
+    _print(result)
+    return 0 if result["ok"] else 1
+
+
 def cmd_whoami(_conn, args) -> int:
     token = sys.stdin.readline().strip()  # never on the command line (shell history, process list)
     try:
@@ -1034,6 +1053,19 @@ def parser() -> argparse.ArgumentParser:
     sc.add_argument("--curator", required=True, help="user:<name>, who holds curate on the book")
     sc.add_argument("--reason", required=True)
     sc.set_defaults(fn=cmd_skill_clear, curator_db=True)
+    er = sub.add_parser("erase", help="legal erasure (D89; needs KUTUPHANE_CURATOR_DSN); `run` is not in this version")
+    ersub = er.add_subparsers(dest="erase_cmd", required=True)
+    ep = ersub.add_parser("plan", help="what an erasure would remove: counts, digests, ids; writes nothing, shows no "
+                                       "content. --by needs curate on every book it touches")
+    ep.add_argument("--by", required=True, help="user:<name>, the person who orders the erasure")
+    ep.add_argument("--digest", action="append", default=[], help="a file digest (sha256, hex); repeatable")
+    ep.add_argument("--file", action="append", default=[], help="<book>/<path>@<content_id>; repeatable")
+    ep.add_argument("--version", action="append", default=[], help="<book>@<content_id>; repeatable")
+    ep.add_argument("--note", action="append", default=[], help="<book>@nt_<64 hex>; repeatable")
+    ep.add_argument("--answer", action="append", default=[], help="a stored answer id; repeatable")
+    ep.set_defaults(fn=cmd_erase_plan, curator_db=True)
+    ev = ersub.add_parser("verify", help="check the chain of erasure records: hashes and signatures; exit 1 if broken")
+    ev.set_defaults(fn=cmd_erase_verify, curator_db=True)
     cu = sub.add_parser("curator", help="curator web: passkeys and acts (docs/25; needs KUTUPHANE_CURATOR_DSN)")
     cusub = cu.add_subparsers(dest="curator_cmd", required=True)
     ce = cusub.add_parser("enroll", help="a one-time enrollment URL (15 minutes, one passkey) for a person")
