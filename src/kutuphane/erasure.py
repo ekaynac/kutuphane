@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import stat
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -422,7 +423,7 @@ def run(conn, key, *, by: str, plan_digest: str, basis: str, request_ref: str, *
                       "counts": {k: v for k, v in done[2].items() if k not in ("plan", "scope")}}
         else:
             result = _apply(conn, key, plan_digest, fingerprint, basis, request_ref, {"by": by, **scope})
-    return {**result, "vacuum": _vacuum(conn, result["counts"])}
+    return {**result, "vacuum": _vacuum(conn, result["counts"], result["erasure"])}
 
 
 def _scope_fingerprint(scope: dict) -> str:
@@ -594,16 +595,40 @@ def _clear_import(conn, seq: int, er: str, pid: int, package: bytes, unread: boo
     raise RuntimeError("a package could not be cleared; nothing was erased")
 
 
-def _vacuum(conn, counts: dict) -> str:
+# Who can still see the rows that the erasure deleted or replaced: a session, a replication slot or a prepared
+# transaction whose snapshot is not newer than the erasure transaction. While one exists, VACUUM keeps the old row
+# versions (their bytes) in the file, whatever it reports.
+_HOLDERS = """
+SELECT count(*) FROM (
+    SELECT coalesce(backend_xmin, backend_xid) AS x FROM pg_stat_activity
+     WHERE pid <> pg_backend_pid() AND backend_type <> 'autovacuum worker'
+    UNION ALL SELECT xmin FROM pg_replication_slots
+    UNION ALL SELECT catalog_xmin FROM pg_replication_slots
+    UNION ALL SELECT transaction FROM pg_prepared_xacts) h
+ WHERE x IS NOT NULL AND age(x) >= age(%s::xid)
+"""
+
+
+def _vacuum(conn, counts: dict, record_id: str | None) -> str:
     """VACUUM (FULL) of the tables that the run changed, outside any transaction: a plain VACUUM frees the dead rows
     for reuse but leaves their bytes in the file (tried on PostgreSQL 17); FULL writes the table and its indexes anew.
-    It locks the table while it runs. 'ok', or why it did not run."""
+    It locks the table while it runs. 'ok' only when no older snapshot held the old row versions before or after it;
+    else 'blocked …' (the bytes stay until those end: run the command again). Else why it did not run."""
+    tables = [t for t in TOUCHED if counts.get(t)]
+    if not tables:
+        return "ok"
     try:
-        for table in TOUCHED:
-            if counts.get(table) and conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None:
+        xid = conn.execute("SELECT xmin::text FROM erasure WHERE id = %s", (record_id,)).fetchone()[0]
+        holders = conn.execute(_HOLDERS, (xid,)).fetchone()[0] if int(xid) > 2 else 0  # 2: frozen, long ago
+        for table in tables:
+            if conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None:
                 conn.execute(f"VACUUM (FULL) {table}")
+        holders = max(holders, conn.execute(_HOLDERS, (xid,)).fetchone()[0] if int(xid) > 2 else 0)
     except psycopg.Error as exc:
-        return f"failed ({type(exc).__name__}): run VACUUM (FULL) by hand on {', '.join(TOUCHED)}"
+        return f"failed ({type(exc).__name__}): run VACUUM (FULL) by hand on {', '.join(tables)}"
+    if holders:
+        return (f"blocked: {holders} other session(s), slot(s) or prepared transaction(s) hold a snapshot from before "
+                "the erasure, so the old bytes stay in the files until they end; run the same command again then")
     return "ok"
 
 
@@ -620,11 +645,10 @@ def record_line(conn, record_id: str) -> dict:
             "hash": bytes(digest).hex(), "signer": signer, "signature": bytes(signature).hex()}
 
 
-def _read_copy(path: Path) -> tuple[list[dict], tuple[int, bytes] | None, bool]:
-    """(records, torn, newline) of an external copy. `torn`: (the length to cut the file to, the cut-off bytes) when the
-    last line is not a whole record (a write that did not finish), else None. `newline`: the last record is whole but
-    lacks its newline."""
-    raw = path.read_bytes()
+def _parse_copy(raw: bytes, label) -> tuple[list[dict], tuple[int, bytes] | None, bool]:
+    """(records, torn, newline) of the bytes of an external copy. `torn`: (the length to cut the file to, the cut-off
+    bytes) when the last line is not a whole record (a write that did not finish), else None. `newline`: the last
+    record is whole but lacks its newline."""
     torn, newline = None, False
     if raw and not raw.endswith(b"\n"):
         head, _, last = raw.rpartition(b"\n")
@@ -640,7 +664,21 @@ def _read_copy(path: Path) -> tuple[list[dict], tuple[int, bytes] | None, bool]:
             return records, torn, newline
     except ValueError:
         pass
-    raise ValueError(f"{path} is not a file of erasure records (one JSON record per line)")
+    raise ValueError(f"{label} is not a file of erasure records (one JSON record per line)")
+
+
+def _open_copy(path: Path) -> int:
+    """The descriptor of the file, opened once and never through a symbolic link, and checked on that descriptor: a
+    regular file of this user that no one else can read. A new file is created `0600`, and only if it is new."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        os.close(fd)
+        raise ValueError(f"{path} must be a regular file of this user that no one else can read (chmod 600)")
+    return fd
 
 
 def _line(conn, record_id: str) -> bytes:
@@ -649,29 +687,29 @@ def _line(conn, record_id: str) -> bytes:
 
 def sync_external(conn, path) -> int:
     """Bring the external JSONL (created 0600) up to the chain: write, in chain order, every record that the file does
-    not hold yet. Under the erasure lock, which is taken before the file is looked at, so two runs cannot write their
-    records in the wrong order or twice, and a record that an earlier attempt missed is written now. The file must
+    not hold yet. Under the erasure lock, which is taken before the file is opened, so two runs cannot write their
+    records in the wrong order or twice, and a record that an earlier attempt missed is written now. The file is opened
+    once, without following a link, and everything is read, checked and written through that one descriptor. It must
     already be the start of the chain, once each, in order and equal to the records of the database; else it is
     refused and not changed. A last line that an earlier write did not finish is cut off first, if it is the start of
-    the next record. The file and its folder are flushed to disk on every call, so a
-    success is reported only after that. Returns the number of records written."""
+    the next record. The file and its folder are flushed to disk on every call, so a success is reported only after
+    that. Returns the number of records written."""
     path = Path(path)
     with conn.transaction():
         lock(conn)
-        new = not path.exists()
-        if not new and path.stat().st_mode & 0o077:
-            raise ValueError(f"{path} must be private (chmod 600)")
-        chain = [rid for (rid,) in conn.execute("SELECT id FROM erasure ORDER BY seq")]
-        records, torn, newline = ([], None, False) if new else _read_copy(path)
-        listed = [r.get("id") for r in records]
-        todo = chain[len(listed):]
-        if (listed != chain[:len(listed)] or any(r != record_line(conn, r["id"]) for r in records)
-                # a cut-off last line is the start of the next record of the chain, and nothing else
-                or (torn is not None and not (todo and _line(conn, todo[0]).startswith(torn[1])))):
-            raise ValueError(f"{path} is not the start of the chain of erasure records, once each, in order and as "
-                             "the database holds them; it was not changed")
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = _open_copy(path)
         try:
+            chain = [rid for (rid,) in conn.execute("SELECT id FROM erasure ORDER BY seq")]
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), "rb") as source:
+                records, torn, newline = _parse_copy(source.read(), path)
+            listed = [r.get("id") for r in records]
+            todo = chain[len(listed):]
+            if (listed != chain[:len(listed)] or any(r != record_line(conn, r["id"]) for r in records)
+                    # a cut-off last line is the start of the next record of the chain, and nothing else
+                    or (torn is not None and not (todo and _line(conn, todo[0]).startswith(torn[1])))):
+                raise ValueError(f"{path} is not the start of the chain of erasure records, once each, in order and as "
+                                 "the database holds them; it was not changed")
             if torn is not None:
                 os.ftruncate(fd, torn[0])
             data = (b"\n" if newline else b"") + b"".join(_line(conn, rid) for rid in todo)
@@ -681,7 +719,7 @@ def sync_external(conn, path) -> int:
             os.fsync(fd)
         finally:
             os.close(fd)
-        folder = os.open(path.parent, os.O_RDONLY)
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(folder)
         finally:
@@ -691,7 +729,7 @@ def sync_external(conn, path) -> int:
 
 def external_records(path) -> list[dict]:
     """The records of an external copy, in file order."""
-    records, torn, _ = _read_copy(Path(path))
+    records, torn, _ = _parse_copy(Path(path).read_bytes(), path)
     if torn is not None:
         raise ValueError(f"{path} ends with a line that is not a whole record; run `erase run --append-to` again")
     if not records or not all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in records):

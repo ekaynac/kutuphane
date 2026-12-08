@@ -1215,7 +1215,8 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   and package. `--append-to FILE` also writes to a JSONL file (created `0600`, flushed to disk) every record of the
   chain that the file does not hold yet, in chain order, under the erasure lock. Keep that file apart from the
   backups: a restore from an old backup needs it to apply the erasure again (a later version). If the file could not
-  be written, `run` says so (exit 1); run the same command again to write it. A file that others can read, or that is not the start of the chain (a gap, a duplicate, a foreign id, another
+  be written, `run` says so (exit 1); run the same command again to write it. The file is opened once, never through a symbolic link, and must be a regular file of the same user that no one else
+  can read. A file that is not the start of the chain (a gap, a duplicate, a foreign id, another
   order, a record that differs from the database), is refused and not changed. The file and its folder are flushed to disk on every call.
 - **Output and exit codes:** `erasure: er_…`, `status`, `counts`, `vacuum: ok`, and the external copy.
   Never content. Exit 3: `--by` lacks `curate`. Exit 2: a refusal. Exit 1: the vacuum or the external copy failed
@@ -1233,7 +1234,10 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
 **The vacuum.** After the commit, `run` runs `VACUUM (FULL)` on each table that it changed, outside the transaction.
 A plain `VACUUM` is not enough: it frees the rows for reuse and leaves their bytes in the file. `VACUUM (FULL)` writes
 the table and its indexes anew, locks the table while it runs, and needs free disk for a copy. Plan the run for a quiet
-hour. `run` waits for a transaction that has the table open. If the vacuum fails, the output says `vacuum: failed` and
+hour. `run` waits for a transaction that has the table open. `vacuum: ok` is printed only when no other session, replication slot or prepared transaction held a snapshot from
+before the erasure: such a snapshot keeps the old row versions, and their bytes, in the files whatever the vacuum does.
+Then the output says `vacuum: blocked` and exits 1: end that session (or wait for it), then run the same command
+again (it runs the vacuum again and changes nothing else). If the vacuum fails, the output says `vacuum: failed` and
 exits 1; run the same command again, or run `VACUUM (FULL)` by hand on the tables that it names.
 
 **Check the physical result by hand (not part of the tests).** On a scratch copy: run the erasure, `CHECKPOINT`, then

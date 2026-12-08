@@ -637,7 +637,7 @@ def test_the_external_copy_holds_every_record_once_in_chain_order_whenever_it_is
     assert signing.verify(signing.raw_public(key.public_key()), bytes.fromhex(a["signature"]), bytes.fromhex(a["hash"]))
     assert stat.S_IMODE(external.stat().st_mode) == 0o600
     external.chmod(0o644)  # a copy that others can read is refused
-    with pytest.raises(ValueError, match="private"):
+    with pytest.raises(ValueError, match="no one else can read"):
         erasure.sync_external(env, external)
 
 
@@ -875,3 +875,61 @@ def test_an_unrelated_file_is_not_taken_for_a_copy_and_not_changed(run_env, key,
     path.chmod(0o600)
     assert erasure.sync_external(run_env, path) == 1
     assert erasure.external_records(path) == [chain_line]
+
+
+# --- the vacuum does not say ok while an older snapshot still holds the old bytes ------------------------------------
+
+def test_the_vacuum_is_not_ok_while_a_session_from_before_the_erasure_holds_a_snapshot(run_env, conn2, key, capsys):
+    env = run_env
+    scope = scope_of(env)
+    plan = erasure.plan(env, by=BY, **scope)["plan_digest"]
+    conn2.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    conn2.execute("SELECT 1")  # a snapshot older than the erasure; it touches no table, so the vacuum can run
+    out = erase(env, key, plan=plan, **scope)
+    assert out["changed"] and out["vacuum"].startswith("blocked") and "1 other session" in out["vacuum"]
+    again = erase(env, key, plan=plan, **scope)  # still open: still not ok, and nothing else changes
+    assert not again["changed"] and again["vacuum"].startswith("blocked")
+    conn2.execute("COMMIT")
+    assert erase(env, key, plan=plan, **scope)["vacuum"] == "ok"  # the same command again, after it ended
+
+
+def test_the_command_exits_1_and_says_blocked_while_an_older_snapshot_is_open(run_env, conn2, owner_cli, key, monkeypatch,
+                                                                              tmp_path, capsys):
+    monkeypatch.setenv(signing.KEY_ENV, str(tmp_path / "k.pem"))
+    scope = ["--file", f"kitap/{RUNBOOK}@{content_id(run_env)}"]
+    plan = erasure.plan(run_env, by=BY, files=scope[1:])["plan_digest"]
+    conn2.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    conn2.execute("SELECT 1")
+    assert cli.main(argv_of(plan, scope=scope)) == 1
+    assert "vacuum: blocked" in capsys.readouterr().out
+    conn2.execute("COMMIT")
+    assert cli.main(argv_of(plan, scope=scope)) == 0
+    assert "vacuum: ok" in capsys.readouterr().out
+
+
+# --- the external file is opened once ---------------------------------------------------------------------------------
+
+def test_a_link_a_folder_or_a_file_that_others_can_read_is_never_written_or_cut(run_env, key, tmp_path):
+    env = run_env
+    erase(env, key, **scope_of(env))
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do not touch")
+    victim.chmod(0o600)
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(victim)
+    with pytest.raises(OSError):  # a symbolic link is not followed
+        erasure.sync_external(env, link)
+    assert victim.read_text() == "do not touch"
+    (tmp_path / "dir").mkdir()
+    with pytest.raises(OSError):
+        erasure.sync_external(env, tmp_path / "dir")
+    open_file = tmp_path / "open.jsonl"
+    open_file.write_text("")
+    open_file.chmod(0o640)
+    with pytest.raises(ValueError, match="no one else can read"):
+        erasure.sync_external(env, open_file)
+    assert open_file.read_text() == ""
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo, 0o600)
+    with pytest.raises(ValueError, match="regular file"):
+        erasure.sync_external(env, fifo)
