@@ -469,16 +469,29 @@ def test_a_skill_file_that_was_erased_is_not_found_erased_for_a_reader_and_forbi
         skills.read(conn, Actor(B), "skill://skills/demo/notes.md")
 
 
-def test_quotes_and_passage_mapping_skip_an_erased_passage(env, key):
-    from kutuphane import passagemap, quotes
-    erase_file(env, key, RUNBOOK)
+def test_quotes_and_passage_mapping_skip_an_erased_passage(env, key, tmp_path):
+    from kutuphane import authz, passagemap, quotes
+    value = "Kayıtlar yedi yıl saklanır ve sonra silinir, istisna yoktur."
+    folder = tmp_path / "q"
+    folder.mkdir()
+    (folder / "records.jsonl").write_text('{"rule": "%s"}\n' % value)
+    (folder / "copy.md").write_text(value + "\n")
+    catalog.publish(env, book="q", title="q", files=read_source(licensed(folder)), policy=LOCAL,
+                    profile=profiles.spec("chunked"))
+    authz.grant(env, "book:q", "read", U)
+    copy = [h for h in search.search(env, Actor(U), "yedi yıl saklanır") if h.citation.path == "copy.md"]
+    assert copy and quotes.quoted(env, Actor(U), copy, log=False)[1]  # the record is named before the erasure
+    erase_file(env, key, "records.jsonl", book="q")  # the record values stay: only the mark keeps the passage out
+    assert env.execute("SELECT count(*) FROM record_value WHERE path = 'records.jsonl'").fetchone()[0] > 0
+    assert quotes.quoted(env, Actor(U), copy, log=False)[1] == {}
+    # passage mapping: an erased passage has no text to map from, and no erased passage is a candidate
     row = env.execute("SELECT book, content_id, profile_id, path, ordinal FROM chunk WHERE path = %s LIMIT 1",
                       (RUNBOOK,)).fetchone()
     live = env.execute("SELECT book, content_id, profile_id, path, ordinal FROM chunk WHERE path = %s LIMIT 1",
                        (POLICY_FILE,)).fetchone()
+    erase_file(env, key, RUNBOOK)
     mapped = passagemap._compute(env, [tuple(row), tuple(live)], {"kitap": (row[1], row[2])})
-    assert mapped[tuple(row)] == (None, "none") and mapped[tuple(live)][0] is not None  # no text to map from
-    assert quotes.quoted(env, Actor(U), [], search.Scope(), log=False) == ([], {})  # nothing to quote from erased text
+    assert mapped[tuple(row)] == (None, "none") and mapped[tuple(live)][0] is not None
 
 
 def test_http_reads_of_an_erased_file_are_404_with_the_text_for_a_reader_and_403_for_others(env, key, keys, verifier):
