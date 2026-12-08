@@ -247,7 +247,7 @@ def test_the_record_and_the_external_copy_hold_no_substring_of_the_erased_conten
     texts.append(env.execute("SELECT body FROM answer").fetchone()[0])
     external = tmp_path / "erasures.jsonl"
     out = erase(env, key, versions=[f"gizli@{content_id(env, 'gizli')}"])
-    erasure.append_external(external, erasure.record_line(env, out["erasure"]))
+    assert erasure.sync_external(env, external) == 1
     everything = json.dumps(env.execute("SELECT to_jsonb(e) FROM erasure e").fetchall(), default=str) + \
         json.dumps(env.execute("SELECT to_jsonb(i) FROM erasure_item i").fetchall(), default=str) + external.read_text()
     assert NEEDLE.lower() not in everything.lower()
@@ -570,11 +570,11 @@ def test_the_command_writes_the_external_copy_that_a_failed_first_attempt_missed
     scope = ["--file", f"kitap/{RUNBOOK}@{content_id(env)}"]
     plan = erasure.plan(env, by=BY, files=scope[1:])["plan_digest"]
     external = tmp_path / "erased.jsonl"
-    real = erasure.append_external
-    monkeypatch.setattr(erasure, "append_external", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    real = erasure.sync_external
+    monkeypatch.setattr(erasure, "sync_external", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
     assert cli.main(argv_of(plan, "--append-to", str(external), scope=scope)) == 1
     assert "external copy" in capsys.readouterr().err and env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 1
-    monkeypatch.setattr(erasure, "append_external", real)
+    monkeypatch.setattr(erasure, "sync_external", real)
     assert cli.main(argv_of(plan, "--append-to", str(external), scope=scope)) == 0
     assert len(external.read_text().splitlines()) == 1
 
@@ -588,18 +588,17 @@ def test_an_unwritable_external_path_is_refused_before_anything_is_erased(run_en
     assert run_env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 0
 
 
-def test_verify_finds_a_missing_tail_with_the_last_id_of_the_external_copy(conn, key, owner_cli, monkeypatch, tmp_path,
-                                                                           capsys):
+def test_verify_finds_a_missing_tail_with_the_external_copy(conn, key, owner_cli, monkeypatch, tmp_path, capsys):
     monkeypatch.setenv(signing.KEY_ENV, str(tmp_path / "k.pem"))
     chain(conn, key, 3)
     external = tmp_path / "e.jsonl"
-    last = conn.execute("SELECT id FROM erasure ORDER BY seq DESC LIMIT 1").fetchone()[0]
-    erasure.append_external(external, erasure.record_line(conn, last))
-    assert erasure.verify(conn, key.public_key(), external_last=last)["ok"]
+    assert erasure.sync_external(conn, external) == 3
+    listed = erasure.external_ids(external)
+    assert erasure.verify(conn, key.public_key(), listed)["external"] == "ok"
     owner(conn, "DELETE FROM erasure_item WHERE erasure = (SELECT max(seq) FROM erasure)")
     owner(conn, "DELETE FROM erasure WHERE seq = (SELECT max(seq) FROM erasure)")
     assert erasure.verify(conn, key.public_key())["ok"]  # a cut chain is a valid chain: the limit of S1
-    cut = erasure.verify(conn, key.public_key(), external_last=last)
+    cut = erasure.verify(conn, key.public_key(), listed)
     assert not cut["ok"] and cut["problem"].startswith("tail") and cut["first_bad_seq"] is None
     assert cli.main(["erase", "verify", "--external", str(external)]) == 1
     assert json.loads(capsys.readouterr().out)["problem"].startswith("tail")
@@ -608,16 +607,72 @@ def test_verify_finds_a_missing_tail_with_the_last_id_of_the_external_copy(conn,
     assert cli.main(["erase", "verify", "--external", str(tmp_path / "none.jsonl")]) == 2
 
 
-def test_the_external_copy_of_each_record_follows_the_one_before(run_env, key, tmp_path):
+def test_a_cut_tail_is_found_even_when_the_last_line_of_the_copy_is_an_older_record(conn, key):
+    chain(conn, key, 3)
+    first, second, third = [r[0] for r in conn.execute("SELECT id FROM erasure ORDER BY seq")]
+    owner(conn, "DELETE FROM erasure_item WHERE erasure = (SELECT max(seq) FROM erasure)")
+    owner(conn, "DELETE FROM erasure WHERE seq = (SELECT max(seq) FROM erasure)")
+    # the copy lists the newest record before an older one (two runs that wrote in the wrong order): still found
+    cut = erasure.verify(conn, key.public_key(), [third, second])
+    assert not cut["ok"] and cut["problem"].startswith("tail")
+    # a copy in another order than the chain, or with a record twice, is not good either
+    assert erasure.verify(conn, key.public_key(), [second, first])["problem"].startswith("order")
+    assert erasure.verify(conn, key.public_key(), [first, first])["problem"].startswith("order")
+    assert erasure.verify(conn, key.public_key(), [first, second])["external"] == "ok"
+
+
+def test_the_external_copy_holds_every_record_once_in_chain_order_whenever_it_is_written(run_env, key, tmp_path):
     env = run_env
     external = tmp_path / "e.jsonl"
-    for path in (RUNBOOK, POLICY_FILE):
-        out = erase(env, key, **scope_of(env, path))
-        erasure.append_external(external, erasure.record_line(env, out["erasure"]))
-    first, second = (json.loads(x) for x in external.read_text().splitlines())
-    assert second["prev"] == first["hash"] and first["prev"] == erasure.GENESIS.hex()
-    assert first["signer"] == signing.fingerprint(key.public_key()) and len(bytes.fromhex(first["signature"])) == 64
-    assert signing.verify(signing.raw_public(key.public_key()), bytes.fromhex(first["signature"]),
-                          bytes.fromhex(first["hash"]))
-    assert not erasure.append_external(external, erasure.record_line(env, first["id"]))  # already in the file
-    assert len(external.read_text().splitlines()) == 2
+    first = erase(env, key, **scope_of(env, RUNBOOK))
+    second = erase(env, key, **scope_of(env, POLICY_FILE))  # the copy is written only now, after both runs
+    assert erasure.sync_external(env, external) == 2 and erasure.sync_external(env, external) == 0
+    a, b = (json.loads(x) for x in external.read_text().splitlines())
+    assert (a["id"], b["id"]) == (first["erasure"], second["erasure"])
+    assert b["prev"] == a["hash"] and a["prev"] == erasure.GENESIS.hex()
+    assert a["signer"] == signing.fingerprint(key.public_key()) and len(bytes.fromhex(a["signature"])) == 64
+    assert signing.verify(signing.raw_public(key.public_key()), bytes.fromhex(a["signature"]), bytes.fromhex(a["hash"]))
+    assert stat.S_IMODE(external.stat().st_mode) == 0o600
+    external.chmod(0o644)  # a copy that others can read is refused
+    with pytest.raises(ValueError, match="private"):
+        erasure.sync_external(env, external)
+
+
+# --- the second run needs the right too, and every name of a file in a package -------------------------------------
+
+def test_the_same_plan_run_again_by_a_person_without_curate_is_refused(run_env, key):
+    env = run_env
+    scope = scope_of(env)
+    plan = erasure.plan(env, by=BY, **scope)["plan_digest"]
+    erase(env, key, plan=plan, **scope)
+    before = tables_state(env)
+    for by in ("user:andere", "user:ayse"):
+        with pytest.raises(PermissionError) as refused:
+            erase(env, key, plan=plan, by=by, **scope)
+        assert "kitap" not in str(refused.value)
+    assert tables_state(env) == before
+    authz.grant(env, "book:kitap", "curate", "user:andere")
+    assert not erase(env, key, plan=plan, by="user:andere", **scope)["changed"]  # a person who holds it may
+
+
+def test_an_answer_named_on_its_own_is_idempotent_too(run_env, key, fake):
+    aid = stored_answer(run_env, fake)
+    plan = erasure.plan(run_env, by=BY, answers=[aid])["plan_digest"]
+    first = erase(run_env, key, plan=plan, answers=[aid])
+    again = erase(run_env, key, plan=plan, answers=[aid])
+    assert first["changed"] and not again["changed"] and again["erasure"] == first["erasure"]
+
+
+def test_a_failed_package_that_holds_the_file_under_any_member_name_is_cleared(run_env, key, tmp_path):
+    env = run_env
+    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
+                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
+    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
+    named = {"leak.txt": data, **keep}
+    pids = []
+    for members in (named, {"./content/x.md": data, **keep}, {"content/deep/er.md": data, **keep}, keep):
+        pids.append(packages.receive(env, tar_of(members))["id"])
+    erase(env, key, **scope_of(env))
+    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
+    assert [now[i] == b"" for i in pids] == [True, True, True, False]
+    assert all(data not in v for v in now.values())

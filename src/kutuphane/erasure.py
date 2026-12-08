@@ -51,23 +51,34 @@ def seal(prev: bytes, record_body: dict, key) -> dict:
             "signature": key.sign(digest)}
 
 
-def verify(conn, public=None, external_last: str | None = None) -> dict:
+def verify(conn, public=None, external: list[str] | None = None) -> dict:
     """Walk the chain by `seq`: link, hash, id and (with `public`, an Ed25519 public key) the signature of each
     record. {ok, records, signatures, first_bad_seq, problem}. Without a key the signatures are not checked.
-    `external_last`: the id of the last record of a copy kept outside the database; the chain must hold it, or a
-    tail was cut (a chain cut at its end is still a valid chain). One snapshot: a record that is written while this
-    runs is not half seen."""
+    `external`: the ids of the records of a copy kept outside the database, in file order. Every one must be in the
+    chain, in chain order; else a tail (or a record) was cut: a chain cut at its end is still a valid chain.
+    One snapshot: a record that is written while this runs is not half seen."""
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         result = _walk(conn, public)
-        if external_last is not None:
-            if not result["ok"] or conn.execute("SELECT 1 FROM erasure WHERE id = %s", (external_last,)).fetchone():
-                result["external"] = "ok" if result["ok"] else "not checked"
+        if external is not None:
+            if not result["ok"]:
+                result["external"] = "not checked"
+            elif problem := _external_problem(conn, external):
+                result.update(ok=False, external="bad", problem=problem)
             else:
-                result.update(ok=False, external="missing",
-                              problem="tail: the last record of the external copy is not in the chain; records were "
-                                      "removed, or this database is from before them")
+                result["external"] = "ok"
         return result
+
+
+def _external_problem(conn, external: list[str]) -> str | None:
+    seqs = dict(conn.execute("SELECT id, seq FROM erasure WHERE id = ANY(%s)", (external,)).fetchall())
+    for rid in external:
+        if rid not in seqs:
+            return (f"tail: record {rid} of the external copy is not in the chain; records were removed, or this "
+                    "database is from before them")
+    if [seqs[r] for r in external] != sorted(seqs[r] for r in external) or len(set(external)) != len(external):
+        return "order: the external copy does not list the records once each, in the order of the chain"
+    return None
 
 
 def _walk(conn, public) -> dict:
@@ -396,10 +407,27 @@ def run(conn, key, *, by: str, plan_digest: str, basis: str, request_ref: str, *
                          "80 characters; never a name or free text")
     with conn.transaction():
         lock(conn)  # the first statement: every later statement sees what committed before the lock was ours
-        done = conn.execute("SELECT id, summary FROM erasure WHERE summary->>'plan' = %s", (plan_digest,)).fetchone()
-        result = ({"changed": False, "erasure": done[0], "counts": {k: v for k, v in done[1].items() if k != "plan"}}
-                  if done else _apply(conn, key, plan_digest, basis, request_ref, {"by": by, **scope}))
+        done = conn.execute("SELECT seq, id, summary FROM erasure WHERE summary->>'plan' = %s", (plan_digest,)).fetchone()
+        if done:  # the same right as for the first run: a record is not handed to a person who lacks curate now
+            _require_curate(conn, by, _record_books(conn, done[0]))
+            result = {"changed": False, "erasure": done[1], "counts": {k: v for k, v in done[2].items() if k != "plan"}}
+        else:
+            result = _apply(conn, key, plan_digest, basis, request_ref, {"by": by, **scope})
     return {**result, "vacuum": _vacuum(conn, result["counts"])}
+
+
+def _record_books(conn, seq: int) -> list[str]:
+    """The books that the record `seq` touched: the versions that list its digests, the source books of its answers
+    and the books of its packages (a package that failed verification names none)."""
+    return [b for (b,) in conn.execute(
+        "SELECT DISTINCT b FROM (SELECT cv.book AS b FROM erasure_item i CROSS JOIN content_version cv "
+        "CROSS JOIN LATERAL jsonb_array_elements(cv.manifest) e WHERE i.erasure = %(s)s AND i.kind = 'digest' "
+        "AND e->>'sha256' = i.ref UNION SELECT unnest(a.source_books) FROM erasure_item i JOIN answer a "
+        "ON a.id = i.ref WHERE i.erasure = %(s)s AND i.kind = 'answer' UNION SELECT p.book FROM erasure_item i "
+        "JOIN package_import p ON p.id::text = i.ref WHERE i.erasure = %(s)s AND i.kind = 'import' "
+        "UNION SELECT p.book FROM erasure_item i JOIN package_import p ON p.manifest @> jsonb_build_object("
+        "'files', jsonb_build_array(jsonb_build_object('sha256', i.ref))) WHERE i.erasure = %(s)s "
+        "AND i.kind = 'digest') t WHERE b IS NOT NULL", {"s": seq})]
 
 
 def _apply(conn, key, plan_digest: str, basis: str, request_ref: str, scope: dict) -> dict:
@@ -478,7 +506,8 @@ def _apply(conn, key, plan_digest: str, basis: str, request_ref: str, scope: dic
 
 def _unread_imports(conn, digests: set[str]) -> list[int]:
     """The received packages that failed verification (no manifest, so the plan cannot find their files) and keep
-    an erased file, or cannot be read as a tar: once a digest is erased, such a package cannot be shown clean."""
+    an erased file under any member name, or cannot be read as a tar: once a digest is erased, such a package cannot
+    be shown clean."""
     found = []
     for (pid,) in conn.execute("SELECT id FROM package_import WHERE manifest IS NULL AND erasure IS NULL "
                                "AND octet_length(package) > 0 ORDER BY id").fetchall():
@@ -490,8 +519,7 @@ def _unread_imports(conn, digests: set[str]) -> list[int]:
 def _holds(package: bytes, digests: set[str]) -> bool:
     try:
         with tarfile.open(fileobj=io.BytesIO(package), mode="r:") as tar:
-            return any(m.isreg() and m.name.startswith("content/")
-                       and ids.sha256_hex(tar.extractfile(m).read()) in digests for m in tar)
+            return any(m.isreg() and ids.sha256_hex(tar.extractfile(m).read()) in digests for m in tar)
     except tarfile.TarError:
         return True
 
@@ -565,37 +593,43 @@ def _lines(path: Path) -> list[dict]:
         raise ValueError(f"{path} is not a file of erasure records (one JSON record per line)") from None
 
 
-def append_external(path, line: dict) -> bool:
-    """Append a record to the external JSONL (created 0600) and fsync it and, for a new file, its folder. False when
-    the file already holds the record."""
+def sync_external(conn, path) -> int:
+    """Bring the external JSONL (created 0600) up to the chain: write, in chain order, every record that the file does
+    not hold yet, with one fsync (and one of the folder for a new file). Under the erasure lock, so two runs cannot
+    write their records in the wrong order, and a record that an earlier attempt missed is written now. Returns the
+    number of records written."""
     path = Path(path)
     new = not path.exists()
-    if not new:
-        if path.stat().st_mode & 0o077:
-            raise ValueError(f"{path} must be private (chmod 600)")
-        if any(r.get("id") == line["id"] for r in _lines(path)):
-            return False
-    data = json.dumps(line, sort_keys=True, separators=(",", ":")).encode() + b"\n"
-    if not new and path.stat().st_size and path.read_bytes()[-1:] != b"\n":
-        data = b"\n" + data
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    if new:
-        folder = os.open(path.parent, os.O_RDONLY)
+    if not new and path.stat().st_mode & 0o077:
+        raise ValueError(f"{path} must be private (chmod 600)")
+    with conn.transaction():
+        lock(conn)
+        have = set() if new else {r.get("id") for r in _lines(path)}
+        todo = [rid for (rid,) in conn.execute("SELECT id FROM erasure ORDER BY seq") if rid not in have]
+        if not todo:
+            return 0
+        data = b"".join(json.dumps(record_line(conn, rid), sort_keys=True, separators=(",", ":")).encode() + b"\n"
+                        for rid in todo)
+        if not new and path.stat().st_size and path.read_bytes()[-1:] != b"\n":
+            data = b"\n" + data
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.fsync(folder)
+            os.write(fd, data)
+            os.fsync(fd)
         finally:
-            os.close(folder)
-    return True
+            os.close(fd)
+        if new:
+            folder = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+    return len(todo)
 
 
-def last_external_id(path) -> str:
-    """The id of the last record of an external copy."""
+def external_ids(path) -> list[str]:
+    """The ids of the records of an external copy, in file order."""
     records = _lines(Path(path))
-    if not records or not isinstance(records[-1].get("id"), str):
-        raise ValueError(f"{path} holds no erasure record")
-    return records[-1]["id"]
+    if not records or not all(isinstance(r.get("id"), str) for r in records):
+        raise ValueError(f"{path} holds no erasure record, or a line without an id")
+    return [r["id"] for r in records]

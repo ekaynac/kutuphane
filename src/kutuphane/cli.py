@@ -737,9 +737,9 @@ def cmd_erase_plan(conn, args) -> int:
 def cmd_erase_verify(conn, args) -> int:
     """D89: walk the chain of erasure records and check the signatures with the installation key
     (KUTUPHANE_SIGNING_KEY). `--links-only` checks links and hashes alone, for a key that is lost (it says so).
-    `--external FILE`: the last record of that copy must be in the chain."""
-    last = erasure.last_external_id(args.external) if args.external else None
-    result = erasure.verify(conn, None if args.links_only else signing.load_private().public_key(), last)
+    `--external FILE`: every record of that copy must be in the chain, once, in the order of the chain."""
+    listed = erasure.external_ids(args.external) if args.external else None
+    result = erasure.verify(conn, None if args.links_only else signing.load_private().public_key(), listed)
     _print(result)
     return 0 if result["ok"] else 1
 
@@ -764,14 +764,14 @@ def cmd_erase_run(conn, args) -> int:
         print("counts: " + ", ".join(f"{k}={v}" for k, v in sorted(out["counts"].items())))
     print(f"vacuum: {out['vacuum']}")
     code = 0 if out["vacuum"] == "ok" else 1
-    if target is not None and out["erasure"]:
+    if target is not None:
         try:
-            added = erasure.append_external(target, erasure.record_line(conn, out["erasure"]))
+            added = erasure.sync_external(conn, target)
         except (OSError, ValueError) as exc:
             print(f"error: {out['erasure']} is in the database, but the external copy was not written: {exc}; run the "
                   "same command again", file=sys.stderr)
             return 1
-        print(f"external copy: {target} ({'appended' if added else 'already there'})")
+        print(f"external copy: {target} ({added} record(s) appended)")
     return code
 
 
@@ -1107,14 +1107,14 @@ def parser() -> argparse.ArgumentParser:
     er_run.add_argument("--basis", required=True, choices=erasure.BASES, help="the legal basis, a fixed code")
     er_run.add_argument("--request-ref", required=True, help="a ticket or file number (letters, digits . _ : / # -); "
                                                              "never a name or free text")
-    er_run.add_argument("--append-to", help="also append the record to this JSONL (created 0600, fsync); keep it "
-                                            "apart from the backups")
+    er_run.add_argument("--append-to", help="also write the records of the chain that this file lacks to it, as JSONL "
+                                            "(created 0600, fsync); keep it apart from the backups")
     er_run.set_defaults(fn=cmd_erase_run, curator_db=True)
     ev = ersub.add_parser("verify", help="check the chain of erasure records: hashes and signatures; exit 1 if broken")
     ev.add_argument("--links-only", action="store_true",
                     help="check links and hashes, not the signatures (the installation key is lost); says so")
-    ev.add_argument("--external", help="the external JSONL of `erase run --append-to`: its last record must be in "
-                                       "the chain, else a tail was cut (exit 1)")
+    ev.add_argument("--external", help="the external JSONL of `erase run --append-to`: all its records must be in "
+                                       "the chain, in its order, else a tail was cut (exit 1)")
     ev.set_defaults(fn=cmd_erase_verify, curator_db=True)
     cu = sub.add_parser("curator", help="curator web: passkeys and acts (docs/25; needs KUTUPHANE_CURATOR_DSN)")
     cusub = cu.add_subparsers(dest="curator_cmd", required=True)

@@ -1206,24 +1206,26 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   answer that used the passages (the question of the asker stays), a received package (it keeps `MANIFEST.json` and
   `MANIFEST.sig`, and a package that waited for approval is rejected), the skill front matter and scan findings of an
   erased `SKILL.md`, and the free note of kept runbook feedback. A received package that failed verification has no
-  manifest: `run` reads its tar and clears it when it holds an erased file or cannot be read as a tar. Every touched row gets the
+  manifest: `run` reads its tar and clears it when any member, whatever its name, is an erased file, or when it cannot be read as a tar. Every touched row gets the
   `erasure` mark.
 - **What stays:** the ids, the content hashes (digest, `nt_…` ids, answer and package hashes), the file names and
   paths in manifests and in the access log, the rights, origin and acceptance records, and the question of a stored
   answer. A hash of a short or guessable text can be tested by a guess.
 - **The record:** one `erasure` row, chained and signed with the installation key, with one item per digest, answer
-  and package. `--append-to FILE` also appends it to a JSONL file (created `0600`, flushed to disk). Keep that file
-  apart from the backups: a restore from an old backup needs it to apply the erasure again (a later version). If the
-  file could not be written, `run` says so (exit 1); run the same command again to write it.
-- **Output and exit codes:** `erasure: er_…`, `status`, `counts`, `vacuum: ok`, and the path of the external copy.
+  and package. `--append-to FILE` also writes to a JSONL file (created `0600`, flushed to disk) every record of the
+  chain that the file does not hold yet, in chain order, under the erasure lock. Keep that file apart from the
+  backups: a restore from an old backup needs it to apply the erasure again (a later version). If the file could not
+  be written, `run` says so (exit 1); run the same command again to write it. A file that others can read is refused.
+- **Output and exit codes:** `erasure: er_…`, `status`, `counts`, `vacuum: ok`, and the external copy.
   Never content. Exit 3: `--by` lacks `curate`. Exit 2: a refusal. Exit 1: the vacuum or the external copy failed
   (the erasure itself is committed).
 - **The same plan twice** changes nothing: the second run says `already applied; nothing changed`, prints the same
-  record, and runs the vacuum again. A new plan for a file that is already erased erases only what is new.
+  record, and runs the vacuum again. It needs the same right: `--by` must hold `curate` on every book that the record
+  touched. A new plan for a file that is already erased erases only what is new.
 - **Notes:** this version does not erase notes. A plan that lists a note (`--note`, or a note derived from an erased
   passage) is refused. Notes and the closure of `derived_from` come in a later version.
-- `verify --external FILE` also reads the last record of the external copy. If the chain does not hold that record,
-  `verify` exits 1 with `tail`: records were removed.
+- `verify --external FILE` also reads the external copy. Every record in it must be in the chain, once, in the order of
+  the chain. If one is not, `verify` exits 1 with `tail` (records were removed) or `order`.
 
 **The vacuum.** After the commit, `run` runs `VACUUM (FULL)` on each table that it changed, outside the transaction.
 A plain `VACUUM` is not enough: it frees the rows for reuse and leaves their bytes in the file. `VACUUM (FULL)` writes
