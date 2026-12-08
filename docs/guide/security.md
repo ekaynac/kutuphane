@@ -76,7 +76,7 @@ the confirmer withdraws it (R7).
   `publication` from the app role (`deploy/db-roles.sql`), so Core, and any agent that reaches it, cannot publish.
   Published content, passages, quarantine records and the policies and profiles of a version are immutable for the
   app role (it may only add a policy or profile row, and a publication refuses a stored row that differs from the
-  document its id names). Only the owner can order a legal erasure, which replaces content with a marker (D89).
+  document its id names). D89 plans a legal erasure that replaces content with a marker; this version has no such command. When it arrives, only the owner can run it, for a person who holds `curate` on every book it touches.
   The same holds for `book.current_content`, `current_profile` and `current_policy`: the app role may only insert a
   book row without a content version (a journal), so it cannot make a version current or loosen a policy.
   A publication records `acceptance.kind` `operator_cli`: the operator states the person; it is not a passkey proof.
