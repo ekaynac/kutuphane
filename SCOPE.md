@@ -7,16 +7,16 @@
 
 ## Çekirdek (değişmezler)
 - **C1** The write path is the provenance: an agent is never recorded as a person (principle 1, P2, D70).
-- **C2** Acceptance is recorded, never assumed: each item shows who accepted it and how (a person's passkey or statement, a consumer's signed statement, a standing policy, or nobody); a rule becomes current only by a person; a book is strict by default and a looser policy is an explicit, revocable choice for one book. `acceptance: none` marks versions published before D85 (`legacy`) (principle 2, D85).
-- **C3** Rights decide before use, inside Kütüphane: `ai_input: n` never reaches a model, `restricted` never leaves in a package, a reader learns nothing about what it may not read; every check fails closed (P3). Search and ask can select by acceptance kind and the catalog paths show it; this is the reader's selection, not a server gate (D85 Q12, #235).
+- **C2** Acceptance is recorded, never assumed: each item shows who accepted it and how (a person's passkey or statement, a consumer's signed statement, a standing policy, or nobody); a rule becomes current only by a person; a book is strict by default and a looser policy is an explicit, revocable choice for one book. `acceptance: none` marks versions published before D85 (`legacy`) (principle 2, D85). The acceptance record of an erased item stays and shows `erased` (D89).
+- **C3** Rights decide before use, inside Kütüphane: `ai_input: n` never reaches a model, `restricted` never leaves in a package, a reader learns nothing about what it may not read; every check fails closed (P3). Search and ask can select by acceptance kind and the catalog paths show it; this is the reader's selection, not a server gate (D85 Q12, #235). An erased item has no content left to gate; a caller who may read the book sees `erased`, not a gap (D89).
 - **C4** Memory is data, never instruction: notes reach a model only as tool results; agent instructions need `activate` and a scan (principle 3).
-- **C5** Nothing is rewritten and everything can be withdrawn; an asset leaves with its rights, origin and acceptance (principles 4, 5).
+- **C5** Nothing is rewritten and everything can be withdrawn; an asset leaves with its rights, origin and acceptance (principles 4, 5). One exception: a person may order a legal erasure (D89). It replaces the bytes of an item with a marker, keeps the item's id, hashes, rights, origin and acceptance records, and writes an append-only, signed erasure record that holds none of the erased content. Nothing else is rewritten.
 
 ## Kapsam içi (yetenekler)
 - **K1** The catalog: books, versions, files, publication facts, kstd item information (D69, #159, #160).
 - **K2** The RAG corpus: search and cited answers over books (D16). Item rights and `local_only` are applied in Kütüphane before each model call, and every call is recorded in `model_call`. Each model stage goes through a gateway or directly to an OpenAI-compatible endpoint (D88); on Spark, Kütüphane's model calls go through LLMDAP (D52, D76). The standalone compose bundles a CPU embedder and reranker, and the answer model is always external. Kütüphane stays decoupled from LLMDAP: an install with no model provider set makes no model call. `model_call` is a usage record, never an audit chain.
 - **K3** Persistent agent memory: journals, notes, Standing, links, outcomes, expiry, sharing, journal export and import (D69, D80).
-- **K4** Acceptance and curation: curator web passkey acts (D72), CLI curation, use policies and the publish timer (D85). A passkey is only for curator acts and gives no session or token to another system.
+- **K4** Acceptance and curation: curator web passkey acts (D72), CLI curation, use policies and the publish timer (D85). A passkey is only for curator acts and gives no session or token to another system. Legal erasure is ordered by a person (`kutuphane erase`, D89).
 - **K5** Packages: `pack`, `export`, `receive`, `submit_package`, signing keys, `trust` (D29, D51, D83).
 - **K6** Rights and access: grants, delegation, `activate`, the skill scan (advice only, D71), handling labels, token checks for configured issuers.
 - **K7** The kstd standard and its reference validator, inside D7.
@@ -54,3 +54,4 @@ Tarihsel/bayat: `docs/05`, `docs/06`, `docs/10`, `docs/research/`. Gerekçe olar
 ## Değişiklik kaydı
 - 2026-11-18 · v1 · Enes onayı (spark-kart, `scope-onay`) · this PR
 - 2026-11-23 · v1.1 · Enes onayı (spark-kart, `hepsi-oneri`, İŞ-44) · K2 follows D88
+- 2026-12-08 · v1.2 · Enes onayı (spark-kart, `kvkk-dort-evet`, İŞ-176) · C5 legal erasure exception, D89

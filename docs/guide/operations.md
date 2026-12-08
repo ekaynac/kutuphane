@@ -1136,7 +1136,8 @@ To withdraw a file from a book, send a package (or `ingest` a folder) without it
   (`read_document`, `GET /v1/files/{book}/{content_id}/{path}`) and open an old citation handle
   (`open_citation`).
 
-Kütüphane cannot erase content in this version (D83). If a published file holds personal data or a secret,
+Kütüphane cannot erase content in this version. Legal erasure is planned in D89 and will arrive with
+`kutuphane erase`. Until then, if a published file holds personal data or a secret,
 withdraw it as above, and stop the old-version reads: publish the remaining files to a new book, grant `read` on
 the new book, and revoke every grant on the old book (`kutuphane revoke`). The bytes stay in the database. Rotate
 a leaked secret at its source.
