@@ -337,3 +337,15 @@ def test_a_citation_of_a_file_that_only_the_record_names_is_erased_for_a_reader(
     assert caught.value.erasure == er
     with pytest.raises(gate.Denied):
         server.op_citation(dsn(), Actor(B), gone)
+
+
+def test_the_receipt_of_an_erased_note_has_the_keys_of_a_normal_one_even_when_a_human_origin_is_asked(env, key):
+    allow(env, J, "propose", user="user:w", agent="agent:w-1")
+    writer = lambda: mcp("agent:w-1", "user:w")  # noqa: E731
+    normal = propose(env, writer(), text="an ordinary note", origin="human")
+    ref = propose(env, mcp(), text="personal data again")["ref"]
+    seq, _ = record(env, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
+    env.execute("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
+                "options = NULL, choice = NULL WHERE id = %s", (seq, ref.split("@")[1]))
+    erased = propose(env, writer(), text="personal data again", origin="human")
+    assert "confirmation" in normal and set(erased) == set(normal) and set(erased["confirmation"]) == set(normal["confirmation"])

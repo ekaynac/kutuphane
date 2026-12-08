@@ -771,7 +771,13 @@ def propose(conn, actor: Actor, args: dict, embedder: llmdap.Routed | None = Non
         if gone:  # no write, no vector; a reader of the journal is told, a writer only gets the plain receipt
             if journal in authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"]).objects("read"):
                 raise gate.Erased(gone)
-            minimal = {"ref": draft.ref, "status": "recorded", "origin": stored, "origin_notice": notice, **licence}
+            request = {}
+            if notice == origins.REFUSED and draft.origin_requested in origins.CONFIRMABLE:
+                from . import confirm  # as the normal receipt has it, with the same shape; nothing is written
+                expires = conn.execute("SELECT now() + make_interval(hours => %s)", (confirm.hours(),)).fetchone()[0]
+                request = {"confirmation": {"url": confirm.url(draft.ref), "expires_at": confirm._iso(expires)}}
+            minimal = {"ref": draft.ref, "status": "recorded", "origin": stored, "origin_notice": notice, **request,
+                       **licence}
             return minimal, False, minimal, []
         again = _prior(conn, actor, draft.key) if draft.key else None
         if again:
