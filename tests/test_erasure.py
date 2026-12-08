@@ -105,7 +105,7 @@ def test_055_applies_on_a_database_at_054_with_data(conn, okf_dir, monkeypatch):
     conn.execute("INSERT INTO answer (id, correlation_id, principal, question, status, body) "
                  "VALUES ('a1', 'c', 'user:x', 'q', 'answered', 'text')")
     chunks = conn.execute("SELECT count(*) FROM chunk").fetchone()[0]
-    assert chunks > 0 and dbmod.migrate(conn) == ["055_erasure.sql"]
+    assert chunks > 0 and dbmod.migrate(conn) == ["055_erasure.sql", "056_erasure_marks_complete.sql"]
     assert conn.execute("SELECT count(*) FROM chunk WHERE erasure IS NULL").fetchone()[0] == chunks
     assert conn.execute("SELECT erasure, body FROM answer").fetchone() == (None, "text")
     catalog.publish(conn, book="kitap2", title="kitap2", files=read_source(okf_dir), policy=POLICY,  # old paths run

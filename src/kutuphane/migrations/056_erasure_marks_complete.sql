@@ -1,0 +1,35 @@
+-- D89 (#271, S2): a record of an erasure and the marks of what it names are committed together or not at all.
+-- The state "an erasure item names a digest (a note, an answer, an import) but a row that it covers is not marked
+-- with its erasure" can never be committed, so a reader that uses the mark (search, vectors, passage reads) and a
+-- reader that uses the record (a file read, a package, a re-entry) always agree. The check runs at COMMIT, after the
+-- owner has inserted the record, the item and the marks in one transaction. A safety net, not the trust boundary: the
+-- owner can disable it, and `erase verify` shows the record. Additive: a new function and a trigger, no column.
+--   digest: every `chunk` of a version that lists the digest is marked with the record of the item.
+--   note, answer, import: the row with that id, when it exists, is marked with it.
+CREATE FUNCTION erasure_marks_complete() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    open_rows bigint;
+BEGIN
+    IF NEW.kind = 'digest' THEN
+        SELECT count(*) INTO open_rows
+          FROM content_version v CROSS JOIN LATERAL jsonb_array_elements(v.manifest) m
+          JOIN chunk c ON c.book = v.book AND c.content_id = v.id AND c.path = m.value->>'path'
+         WHERE m.value->>'sha256' = NEW.ref AND c.erasure IS DISTINCT FROM NEW.erasure;
+    ELSIF NEW.kind = 'note' THEN
+        SELECT count(*) INTO open_rows FROM note WHERE id = NEW.ref AND erasure IS DISTINCT FROM NEW.erasure;
+    ELSIF NEW.kind = 'answer' THEN
+        SELECT count(*) INTO open_rows FROM answer WHERE id = NEW.ref AND erasure IS DISTINCT FROM NEW.erasure;
+    ELSE
+        SELECT count(*) INTO open_rows FROM package_import WHERE id::text = NEW.ref
+           AND erasure IS DISTINCT FROM NEW.erasure;
+    END IF;
+    IF open_rows > 0 THEN
+        RAISE EXCEPTION 'erasure item % % covers % row(s) that are not marked with its erasure (D89)',
+            NEW.kind, NEW.ref, open_rows USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE CONSTRAINT TRIGGER erasure_marks_complete AFTER INSERT ON erasure_item
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION erasure_marks_complete();

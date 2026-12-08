@@ -6,19 +6,12 @@ from kutuphane import curation, curatorqueue, notes, notesquery, passkey
 from kutuphane.gate import Actor
 from test_curatorweb import CFG, U, act, client, env, note, ready  # noqa: F401 (env and client are fixtures)
 from test_erasure import key  # noqa: F401 (a fixture)
-from test_erasure_readers import record
+from test_erasure_readers import erase_notes
 
 J = "hafiza"
-REDACT = ("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
-          "options = NULL, choice = NULL WHERE book = %s AND id = %s")
-
-
 def redact(conn, key, *refs):
-    """What S3 does to a note: the record with its items, then the cleared and marked row. er_…"""
-    seq, er = record(conn, key, [{"kind": "note", "ref": r.split("@")[1], "sha256": None} for r in refs])
-    for r in refs:
-        book, note_id = r.split("@")
-        conn.execute(REDACT, (seq, book, note_id))
+    """The record and the redaction of notes, in one transaction. er_…"""
+    _, er = erase_notes(conn, key, *[r.split("@")[1] for r in refs])
     conn.commit()
     return er
 

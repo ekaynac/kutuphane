@@ -1185,6 +1185,8 @@ kutuphane erase verify
 
 The erasure does not reach backups, packages that were sent out earlier, model providers or LLMDAP.
 
+The database refuses to commit an erasure item (migration 056) while a row that it covers has no mark: for a digest, every passage of a version that lists it; for a note, an answer or an import, the row with that id. The record and the marks are written in one transaction. The owner can switch the check off; `erase verify` still shows the record.
+
 **How every reader answers an erased item.** This version already knows an erasure record (a marked row, a digest or
 an id in `erasure_item`), so that nothing can come back after `erase run` arrives. The rule: a caller who may read the
 book is told; any other caller gets the refusal that he got before (nothing leaks).

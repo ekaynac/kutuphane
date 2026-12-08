@@ -3,6 +3,7 @@ mark rows the way `erase run` will (S3): as the owner role, the record first, th
 bytes. N1 search, N2 open_citation / read_document / list_files, N3 stored answers, N4 re-entry, N5 export, N13 AT-09."""
 import os
 
+import psycopg
 import pytest
 
 from conftest import TEST_DSN_ENV, licensed
@@ -12,6 +13,7 @@ from kutuphane.gate import Actor
 from kutuphane.source import read_source
 from test_answers import fake  # noqa: F401 (a fixture)
 from test_erasure import add_record, digest_of, key  # noqa: F401 (key is a fixture)
+from test_server import keys, verifier  # noqa: F401 (fixtures)
 from test_notes import B, J, LOCAL, U, allow, env, mcp, propose, row  # noqa: F401 (env is a fixture)
 
 QUESTION = "Erişim kayıtları ne kadar saklanır?"
@@ -38,18 +40,45 @@ def add_vectors(conn, path, book="kitap"):
 
 
 def erase_file(conn, key, path, *, book="kitap", extra=(), keep_vectors=False):
-    """What S3 does to a file: the record, the cleared and marked passages, no vector, no bytes. (seq, er_…, digest)."""
+    """What S3 does to a file, in ONE transaction (migration 056 refuses a record whose marks are not there at commit):
+    the record, the cleared and marked passages, no vector, no bytes. (seq, er_…, digest)."""
     digest = digest_of(conn, book, path)
-    seq, er = record(conn, key, [{"kind": "digest", "ref": digest, "sha256": None}, *extra])
-    conn.execute("UPDATE chunk c SET erasure = %s, text = '', tsv = ''::tsvector FROM content_version v, "
-                 "jsonb_array_elements(v.manifest) m WHERE v.book = c.book AND v.id = c.content_id "
-                 "AND m.value->>'path' = c.path AND m.value->>'sha256' = %s", (seq, digest))
-    if not keep_vectors:
-        conn.execute("DELETE FROM chunk_vector v USING chunk c WHERE c.erasure = %s AND (v.book, v.content_id, "
-                     "v.profile_id, v.path, v.ordinal) = (c.book, c.content_id, c.profile_id, c.path, c.ordinal)",
-                     (seq,))
-    conn.execute("DELETE FROM blob WHERE sha256 = %s", (digest,))
+    with conn.transaction():
+        seq, er = record(conn, key, [{"kind": "digest", "ref": digest, "sha256": None}, *extra])
+        conn.execute("UPDATE chunk c SET erasure = %s, text = '', tsv = ''::tsvector FROM content_version v, "
+                     "jsonb_array_elements(v.manifest) m WHERE v.book = c.book AND v.id = c.content_id "
+                     "AND m.value->>'path' = c.path AND m.value->>'sha256' = %s", (seq, digest))
+        if not keep_vectors:
+            conn.execute("DELETE FROM chunk_vector v USING chunk c WHERE c.erasure = %s AND (v.book, v.content_id, "
+                         "v.profile_id, v.path, v.ordinal) = (c.book, c.content_id, c.profile_id, c.path, c.ordinal)",
+                         (seq,))
+        conn.execute("DELETE FROM blob WHERE sha256 = %s", (digest,))
+        for item in extra:  # an answer item: the answer is cleared in the same transaction
+            conn.execute("UPDATE answer SET erasure = %s, body = NULL WHERE id = %s", (seq, item["ref"]))
     return seq, er, digest
+
+
+REDACT = ("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
+          "options = NULL, choice = NULL WHERE id = %s")
+
+
+def erase_notes(conn, key, *note_ids):
+    """The record of the notes and their redaction, in one transaction. (seq, er_…)."""
+    with conn.transaction():
+        seq, er = record(conn, key, [{"kind": "note", "ref": n, "sha256": None} for n in note_ids])
+        for n in note_ids:
+            conn.execute(REDACT, (seq, n))
+    return seq, er
+
+
+def record_only(conn, key, items):
+    """A record whose marks are NOT there: the owner switches the commit check off, as only the owner can. It stands
+    for a database from before the check, and shows that the readers that follow the record do not need the marks."""
+    conn.execute("ALTER TABLE erasure_item DISABLE TRIGGER erasure_marks_complete")
+    try:
+        return record(conn, key, items)
+    finally:
+        conn.execute("ALTER TABLE erasure_item ENABLE TRIGGER erasure_marks_complete")
 
 
 def passage(conn, path, book="kitap") -> str:
@@ -132,7 +161,6 @@ def test_a_reopened_answer_has_no_body_and_its_evidence_has_no_text(env, key, fa
     aid = stored_answer(env, fake)
     assert answers.reopen(env, Actor(U), aid)["body"] and "erased" not in answers.reopen(env, Actor(U), aid)
     seq, er, _ = erase_file(env, key, POLICY_FILE, extra=[{"kind": "answer", "ref": aid, "sha256": None}])
-    env.execute("UPDATE answer SET erasure = %s, body = NULL WHERE id = %s", (seq, aid))
     shown = answers.reopen(env, Actor(U), aid)
     assert shown["body"] is None and shown["status"] == "answered" and shown["question"] == QUESTION
     assert shown["erased"] == {"erasure": er, "at": env.execute("SELECT at FROM erasure WHERE seq = %s",
@@ -183,9 +211,7 @@ def test_an_erased_note_is_neither_written_nor_embedded_again(env, key, monkeypa
     text = "a note with personal data"
     ref = propose(env, mcp(), text=text)["ref"]
     note_id = ref.split("@")[1]
-    seq, er = record(env, key, [{"kind": "note", "ref": note_id, "sha256": None}])
-    env.execute("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
-                "options = NULL, choice = NULL WHERE id = %s", (seq, note_id))
+    seq, er = erase_notes(env, key, note_id)
     allow(env, J, "propose", user="user:w", agent="agent:w-1")  # may write, may not read the journal
     writes = lambda: (row(env, "SELECT count(*) FROM write_record")[0], row(env, "SELECT count(*) FROM note")[0],  # noqa: E731
                       row(env, "SELECT count(*) FROM note_vector")[0])
@@ -206,9 +232,7 @@ def test_an_erased_note_is_neither_written_nor_embedded_again(env, key, monkeypa
 def test_an_old_jsonl_with_an_erased_note_is_refused(env, key):
     text = "record with personal data"
     ref = propose(env, mcp(), text=text)["ref"]
-    seq, er = record(env, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
-    env.execute("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
-                "options = NULL, choice = NULL WHERE id = %s", (seq, ref.split("@")[1]))
+    seq, er = erase_notes(env, key, ref.split("@")[1])
     counted = lambda: row(env, "SELECT count(*) FROM note_import")[0]  # noqa: E731
     with pytest.raises(ValueError, match=rf"erased \({er}\)"):
         noteimport.run(env, Actor(U), J, ['{"id": "r1", "kind": "finding", "text": "%s"}' % text])
@@ -239,7 +263,6 @@ def test_explain_says_erased_for_a_call_of_an_erased_answer_and_missing_for_a_re
     answers.ask(env, fake.bridge(), second, QUESTION, model="qwen")
     assert audit.explain(env, first.correlation_id, [])["model_calls"][0]["llmdap_status"] == "missing"
     seq, er, _ = erase_file(env, key, POLICY_FILE, extra=[{"kind": "answer", "ref": aid, "sha256": None}])
-    env.execute("UPDATE answer SET erasure = %s, body = NULL WHERE id = %s", (seq, aid))
     report = audit.explain(env, first.correlation_id, [])
     assert [c["llmdap_status"] for c in report["model_calls"]] == ["erased"] and report["complete"]
     assert report["erased"] == [{"erasure": er, "kind": "answer", "ref": aid}]
@@ -271,9 +294,7 @@ def test_index_embeds_no_erased_passage_and_a_note_cannot_cite_one(env, key):
 def test_nothing_new_links_to_or_derives_from_an_erased_note_and_no_outcome_is_recorded_for_it(env, key):
     ref = propose(env, mcp(), text="personal data")["ref"]
     other = propose(env, mcp(), text="an ordinary note")["ref"]
-    seq, _ = record(env, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
-    env.execute("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
-                "options = NULL, choice = NULL WHERE id = %s", (seq, ref.split("@")[1]))
+    seq, _ = erase_notes(env, key, ref.split("@")[1])
     with pytest.raises(gate.NotFound, match="no such note"):
         notes.link(env, mcp(), other, "same_as", ref)
     with pytest.raises(gate.NotFound, match="no such note"):
@@ -297,9 +318,7 @@ def test_a_retry_of_an_outcome_written_before_the_erasure_is_not_found(env, key)
     ref = propose(env, mcp(), text="personal data")["ref"]
     args = {"ref": ref, "task_ref": "task-1", "result": "passed", "idempotency_key": "outcome-key-2"}
     assert outcomes.record(env, mcp(), args)[1] is False
-    seq, _ = record(env, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
-    env.execute("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
-                "options = NULL, choice = NULL WHERE id = %s", (seq, ref.split("@")[1]))
+    seq, _ = erase_notes(env, key, ref.split("@")[1])
     with pytest.raises(gate.NotFound, match="no such note"):
         outcomes.record(env, mcp(), args)
 
@@ -315,7 +334,7 @@ def test_the_record_decides_even_when_the_bytes_are_still_there(env, key):
     """A restored backup or a half-done erasure may leave the blob: no reader hands it out."""
     cid = content_id(env)
     digest = digest_of(env, "kitap", RUNBOOK)
-    record(env, key, [{"kind": "digest", "ref": digest, "sha256": None}])
+    record_only(env, key, [{"kind": "digest", "ref": digest, "sha256": None}])
     assert env.execute("SELECT count(*) FROM blob WHERE sha256 = %s", (digest,)).fetchone()[0] == 1
     with pytest.raises(gate.Erased):
         server.op_file(dsn(), Actor(U), "kitap", cid, RUNBOOK)
@@ -324,14 +343,14 @@ def test_the_record_decides_even_when_the_bytes_are_still_there(env, key):
 
 
 def test_list_files_says_zero_passages_for_a_digest_that_only_the_record_names(env, key):
-    record(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", RUNBOOK), "sha256": None}])
+    record_only(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", RUNBOOK), "sha256": None}])
     files = {f["path"]: f for f in server.op_book_files(dsn(), Actor(U), "kitap")["files"]}
     assert files[RUNBOOK]["erased"] is True and files[RUNBOOK]["passages"] == 0 and files[POLICY_FILE]["passages"] > 0
 
 
 def test_a_citation_of_a_file_that_only_the_record_names_is_erased_for_a_reader(env, key):
     gone = passage(env, RUNBOOK)
-    _, er = record(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", RUNBOOK), "sha256": None}])
+    _, er = record_only(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", RUNBOOK), "sha256": None}])
     with pytest.raises(gate.Erased) as caught:
         server.op_citation(dsn(), Actor(U), gone)
     assert caught.value.erasure == er
@@ -344,16 +363,14 @@ def test_the_receipt_of_an_erased_note_has_the_keys_of_a_normal_one_even_when_a_
     writer = lambda: mcp("agent:w-1", "user:w")  # noqa: E731
     normal = propose(env, writer(), text="an ordinary note", origin="human")
     ref = propose(env, mcp(), text="personal data again")["ref"]
-    seq, _ = record(env, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
-    env.execute("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
-                "options = NULL, choice = NULL WHERE id = %s", (seq, ref.split("@")[1]))
+    seq, _ = erase_notes(env, key, ref.split("@")[1])
     erased = propose(env, writer(), text="personal data again", origin="human")
     assert "confirmation" in normal and set(erased) == set(normal) and set(erased["confirmation"]) == set(normal["confirmation"])
 
 
 def test_reopen_hides_a_source_that_only_the_record_names(env, key, fake):
     aid = stored_answer(env, fake)
-    record(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", POLICY_FILE), "sha256": None}])
+    record_only(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", POLICY_FILE), "sha256": None}])
     shown = answers.reopen(env, Actor(U), aid)  # no row is marked: the record decides
     assert shown["body"] is None and shown["evidence"][0]["text"] is None and shown["evidence"][0]["erased"] is True
     assert shown["erased"]["erasure"].startswith("er_")
@@ -365,7 +382,117 @@ def test_a_retry_with_a_key_gets_the_receipt_it_had_before_the_erasure(env, key)
     args = {"text": "personal data with a key", "origin": "human", "idempotency_key": "propose-key-1"}
     first = propose(env, writer(), **args)
     ref = first["ref"]
-    seq, _ = record(env, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
-    env.execute("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
-                "options = NULL, choice = NULL WHERE id = %s", (seq, ref.split("@")[1]))
+    seq, _ = erase_notes(env, key, ref.split("@")[1])
     assert propose(env, writer(), **args) == first
+
+
+# --- migration 056: the record and its marks are committed together ----------------------------------------------------
+
+def test_a_record_that_names_a_digest_cannot_commit_without_the_marks_of_its_chunks(env, key):
+    digest = digest_of(env, "kitap", RUNBOOK)
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation, match="not marked"):
+        with env.transaction():
+            record(env, key, [{"kind": "digest", "ref": digest, "sha256": None}])
+    assert env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 0  # nothing of it is left
+    # a partial mark is no mark: one chunk of the file left unmarked
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation, match="not marked"):
+        with env.transaction():
+            seq, _ = record(env, key, [{"kind": "digest", "ref": digest, "sha256": None}])
+            env.execute("UPDATE chunk SET erasure = %s, text = '', tsv = ''::tsvector WHERE path = %s AND ordinal = 0",
+                        (seq, RUNBOOK))
+            if env.execute("SELECT count(*) FROM chunk WHERE path = %s", (RUNBOOK,)).fetchone()[0] < 2:
+                env.execute("INSERT INTO chunk (book, content_id, profile_id, path, ordinal, start_char, end_char, "
+                            "text, instruction, tsv) SELECT book, content_id, profile_id, path, 99, 0, 1, 'x', false, "
+                            "'x'::tsvector FROM chunk WHERE path = %s LIMIT 1", (RUNBOOK,))
+    assert env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 0
+
+
+def test_the_same_record_with_all_its_marks_commits_and_search_and_index_never_see_the_text(env, key):
+    from kutuphane import vectors
+    from test_egress_audit import FakeBridge
+    erase_file(env, key, RUNBOOK)  # record, marks, no vector, no bytes: one transaction
+    assert env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 1
+    assert not env.execute("SELECT 1 FROM chunk WHERE path = %s AND erasure IS NULL", (RUNBOOK,)).fetchone()
+    assert RUNBOOK not in {h.citation.path for h in search.search(env, Actor(U), "doğrulanmış yedeği")}
+    bridge = FakeBridge()
+    try:
+        vectors.index(env, bridge.embedder(), "kitap")
+        sent = [text for path, body in bridge.requests if path.endswith("/embeddings") for text in body["input"]]
+        assert sent and not any("doğrulanmış" in text for text in sent)
+    finally:
+        bridge.server.shutdown()
+
+
+def test_a_note_an_answer_and_an_import_record_needs_its_marks_too(env, key, fake):
+    ref = propose(env, mcp(), text="personal data")["ref"]
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation, match="not marked"):
+        with env.transaction():
+            record(env, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
+    aid = stored_answer(env, fake)
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation, match="not marked"):
+        with env.transaction():
+            record(env, key, [{"kind": "answer", "ref": aid, "sha256": None}])
+    assert env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 0
+    erase_notes(env, key, ref.split("@")[1])  # with the mark in the same transaction it commits
+    assert env.execute("SELECT count(*) FROM erasure_item").fetchone()[0] == 1
+    # an id that is not in this database has nothing to mark (a record that comes from another installation)
+    with env.transaction():
+        record(env, key, [{"kind": "note", "ref": "nt_" + "0" * 64, "sha256": None}])
+
+
+# --- the readers that had no direct test: skill://, quotes, passage mapping, real HTTP -------------------------------
+
+def test_a_skill_file_that_was_erased_is_not_found_erased_for_a_reader_and_forbidden_for_others(conn, tmp_path):
+    from kutuphane import authz, skills
+    folder = tmp_path / "skill"
+    (folder / "demo").mkdir(parents=True)
+    (folder / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: a demo skill\n---\n\nSteps.\n")
+    (folder / "demo" / "notes.md").write_text("A note of the skill.\n")
+    catalog.publish(conn, book="skills", title="skills", files=read_source(licensed(folder)), policy=LOCAL,
+                    profile=profiles.spec("chunked"))
+    authz.grant(conn, "book:skills", "read", U)
+    authz.grant(conn, "book:skills", "activate", U)
+    assert skills.read(conn, Actor(U), "skill://skills/demo/notes.md")[0]  # readable before
+    key_path = tmp_path / "k.pem"
+    signing.generate(key_path)
+    digest = digest_of(conn, "skills", "demo/notes.md")
+    with conn.transaction():
+        seq, er = record(conn, signing.load_private(key_path), [{"kind": "digest", "ref": digest, "sha256": None}])
+        conn.execute("UPDATE chunk c SET erasure = %s, text = '', tsv = ''::tsvector FROM content_version v, "
+                     "jsonb_array_elements(v.manifest) m WHERE v.book = c.book AND v.id = c.content_id "
+                     "AND m.value->>'path' = c.path AND m.value->>'sha256' = %s", (seq, digest))
+        conn.execute("DELETE FROM blob WHERE sha256 = %s", (digest,))
+    with pytest.raises(gate.Erased) as caught:
+        skills.read(conn, Actor(U), "skill://skills/demo/notes.md")
+    assert caught.value.erasure == er
+    with pytest.raises(gate.Denied):
+        skills.read(conn, Actor(B), "skill://skills/demo/notes.md")
+
+
+def test_quotes_and_passage_mapping_skip_an_erased_passage(env, key):
+    from kutuphane import passagemap, quotes
+    erase_file(env, key, RUNBOOK)
+    row = env.execute("SELECT book, content_id, profile_id, path, ordinal FROM chunk WHERE path = %s LIMIT 1",
+                      (RUNBOOK,)).fetchone()
+    live = env.execute("SELECT book, content_id, profile_id, path, ordinal FROM chunk WHERE path = %s LIMIT 1",
+                       (POLICY_FILE,)).fetchone()
+    mapped = passagemap._compute(env, [tuple(row), tuple(live)], {"kitap": (row[1], row[2])})
+    assert mapped[tuple(row)] == (None, "none") and mapped[tuple(live)][0] is not None  # no text to map from
+    assert quotes.quoted(env, Actor(U), [], search.Scope(), log=False) == ([], {})  # nothing to quote from erased text
+
+
+def test_http_reads_of_an_erased_file_are_404_with_the_text_for_a_reader_and_403_for_others(env, key, keys, verifier):
+    from starlette.testclient import TestClient
+    from test_server import PUBLIC, bearer
+    erase_file(env, key, RUNBOOK)
+    app = server.create_app(dsn=dsn(), verifier=verifier, bridge=None, model=None, public_url=PUBLIC)
+    path = f"/v1/files/kitap/{content_id(env)}/{RUNBOOK}"
+    gone = passage(env, RUNBOOK)
+    with TestClient(app) as client:
+        got = client.get(path, headers=bearer(keys, sub="ayse"))
+        assert got.status_code == 404 and got.json()["error"].startswith("not found: erased (er_")
+        cited = client.get("/v1/citation", params={"handle": gone}, headers=bearer(keys, sub="ayse"))
+        assert cited.status_code == 404 and cited.json() == got.json()
+        for url, params in ((path, None), ("/v1/citation", {"handle": gone})):
+            other = client.get(url, params=params, headers=bearer(keys, sub="mehmet"))
+            assert other.status_code == 403 and other.json() == {"error": "forbidden"}
