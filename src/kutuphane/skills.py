@@ -32,7 +32,7 @@ from itertools import groupby
 
 from psycopg.types.json import Jsonb
 
-from . import agentfiles, authz, gate, handling, kstd
+from . import agentfiles, authz, erasure, gate, handling, kstd
 from .gate import Actor
 from .ids import normalize_path
 from .source import SourceError, frontmatter
@@ -258,8 +258,13 @@ def read(conn, actor: Actor, value) -> tuple[bytes, str, dict]:
         skill = max(mine, key=lambda s: s.depth)
         if not _ai_input(kstd.Rights(conn), skill):
             raise gate.Denied(f"{value}: {NO_AI_INPUT}")
-        return skill, bytes(conn.execute("SELECT data FROM blob WHERE sha256 = %s",
-                                         (next(f for f in skill.files if f["path"] == path)["sha256"],)).fetchone()[0])
+        digest = next(f for f in skill.files if f["path"] == path)["sha256"]
+        if gone := erasure.of_digests(conn, [digest]):  # D89: the record decides, not the missing bytes
+            raise gate.Erased(gone[digest])
+        stored = conn.execute("SELECT data FROM blob WHERE sha256 = %s", (digest,)).fetchone()
+        if stored is None:
+            raise gate.NotFound(value)
+        return skill, bytes(stored[0])
     skill, data = gate.guard(conn, actor, f"book:{book}", MODES, fetch, action="read", path=path,
                              blocks_of=lambda found: found[0].triples(), content_of=lambda found: found[0].content_id)
     media_type = next(f["media_type"] for f in skill.files if f["path"] == path)

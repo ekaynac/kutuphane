@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 
 from psycopg.types.json import Jsonb
 
-from . import agentfiles, authz, ids, kstd, passagemap, profiles, skillscan
+from . import agentfiles, authz, erasure, ids, kstd, passagemap, profiles, skillscan
 from .policy import check_policy
 from .source import SourceFile
 
@@ -132,6 +132,9 @@ def publish(conn, *, book: str, title: str, files: list[SourceFile], policy: dic
     channel = None if approved_by is None else "import" if package_import is not None else "ingest"
     if len({f.path for f in files}) != len(files):
         raise ValueError("duplicate file paths: the content id would not cover every stored file")
+    if gone := erasure.of_digests(conn, [f.sha256 for f in files]):  # D89: erased bytes are never taken in again
+        first = min((f for f in files if f.sha256 in gone), key=lambda f: f.path)
+        raise ValueError(f"{first.path}: erased ({gone[first.sha256]}): its bytes are not accepted")
     policy = check_policy(policy)
     content_id = ids.content_id({f.path: f.sha256 for f in files})
     policy_id = ids.policy_id(policy)
@@ -253,16 +256,18 @@ def books(conn, slugs) -> list[dict]:
 
 def files_page(conn, book: str, content_id: str, profile_id: str, cursor: str | None, limit: int) -> list[dict]:
     """Up to `limit` manifest entries of one version after the path `cursor`, by path, each with its passage count
-    in `profile_id` (0: not indexed)."""
+    in `profile_id` (0: not indexed). An erased file (D89) stays listed, with `erased: true` and no passage."""
     rows = conn.execute(
         "SELECT m.entry->>'path', m.entry->>'sha256', (m.entry->>'size')::bigint, m.entry->>'media_type', "
         "(SELECT count(*) FROM chunk k WHERE k.book = c.book AND k.content_id = c.id AND k.profile_id = %s "
-        " AND k.path = m.entry->>'path') "
+        " AND k.path = m.entry->>'path' AND k.erasure IS NULL), "
+        "EXISTS (SELECT 1 FROM erasure_item i WHERE i.kind = 'digest' AND i.ref = m.entry->>'sha256') "
         "FROM content_version c CROSS JOIN LATERAL jsonb_array_elements(c.manifest) AS m(entry) "
         "WHERE c.book = %s AND c.id = %s AND (%s::text IS NULL OR m.entry->>'path' COLLATE \"C\" > %s) "
         "ORDER BY m.entry->>'path' COLLATE \"C\" LIMIT %s",
         (profile_id, book, content_id, cursor, cursor, limit))
-    return [{"path": p, "sha256": s, "size": n, "media_type": t, "passages": k} for p, s, n, t, k in rows]
+    return [{"path": p, "sha256": s, "size": n, "media_type": t, "passages": 0 if gone else k, **({"erased": True} if gone else {})}
+            for p, s, n, t, k, gone in rows]
 
 
 def current_policy(conn, book: str) -> str | None:

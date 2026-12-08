@@ -115,7 +115,8 @@ def _compute(conn, keys, current: dict) -> dict:
     texts = {tuple(r[:5]): r[5] for r in conn.execute(
         "SELECT c.book, c.content_id, c.profile_id, c.path, c.ordinal, c.text FROM chunk c "
         "JOIN unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::int[]) AS k(b, ci, pi, p, o) "
-        "  ON (c.book, c.content_id, c.profile_id, c.path, c.ordinal) = (k.b, k.ci, k.pi, k.p, k.o)", cols)}
+        "  ON (c.book, c.content_id, c.profile_id, c.path, c.ordinal) = (k.b, k.ci, k.pi, k.p, k.o) "
+        "WHERE c.erasure IS NULL", cols)}
     out, candidates = {}, {}
     for key in sorted(keys):
         book, old_content, _p, path, ordinal = key
@@ -123,7 +124,7 @@ def _compute(conn, keys, current: dict) -> dict:
             content_id, profile_id = current[book]
             candidates[(book, path)] = conn.execute(
                 "SELECT ordinal, text FROM chunk WHERE book = %s AND content_id = %s AND profile_id = %s AND path = %s "
-                "ORDER BY ordinal", (book, content_id, profile_id, path)).fetchall()
+                "AND erasure IS NULL ORDER BY ordinal", (book, content_id, profile_id, path)).fetchall()
         same = old_content == current[book][0]
         out[key] = choose(texts[key], ordinal, candidates[(book, path)], same_content=same) if key in texts \
             else (None, "none")

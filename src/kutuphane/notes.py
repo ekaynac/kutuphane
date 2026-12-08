@@ -27,7 +27,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from . import authz, canonical, catalog, db, gate, ids, kstd, llmdap, origin as origins, passagemap, profiles, search, secretscan
+from . import authz, canonical, catalog, db, erasure, gate, ids, kstd, llmdap, origin as origins, passagemap, profiles, search, secretscan
 from . import vectors
 from .gate import Actor, NotFound
 from .ids import CONTROL
@@ -360,11 +360,13 @@ def _journal(conn, book: str) -> tuple[bool, bool, bool]:
 
 def _notes(conn, targets) -> dict:
     """{(book, id): (seq, search, ai_input, source_books, train)} with search, ai_input and train ANDed with the
-    journals of the note's closure now (`note_journal`, docs/24 §20.3, §21.3)."""
+    journals of the note's closure now (`note_journal`, docs/24 §20.3, §21.3). A note that an erasure redacted
+    (D89) is not found: nothing is linked to it or derived from it."""
     keys = sorted({(t[1], t[2]) for t in targets})
     rows = conn.execute("SELECT n.book, n.id, n.seq, n.search AND j.search, n.ai_input AND j.ai_input, n.source_books, "
                         "n.train AND j.train FROM note n JOIN note_journal j ON j.seq = n.seq "
-                        "JOIN unnest(%s::text[], %s::text[]) AS k(book, id) ON (n.book, n.id) = (k.book, k.id)",
+                        "JOIN unnest(%s::text[], %s::text[]) AS k(book, id) ON (n.book, n.id) = (k.book, k.id) "
+                        "WHERE n.erasure IS NULL",
                         ([b for b, _ in keys], [i for _, i in keys])).fetchall()
     found = {(b, i): rest for b, i, *rest in rows}
     missing = [f"{b}@{i}" for b, i in keys if (b, i) not in found]
@@ -376,23 +378,27 @@ def _notes(conn, targets) -> dict:
 def _passages_exist(conn, cites) -> None:
     for c in cites:
         if not conn.execute("SELECT 1 FROM chunk WHERE book = %s AND content_id = %s AND profile_id = %s "
-                            "AND path = %s AND ordinal = %s",
+                            "AND path = %s AND ordinal = %s AND erasure IS NULL",
                             (c.book, c.content_id, c.profile_id, c.path, c.ordinal)).fetchone():
             raise NotFound(f"no such passage: {c.handle}")
 
 
 def effective_standing(conn, seqs, w: int) -> dict:
-    """{seq: (value, event seq)}: the latest Standing event with seq <= w, else ("pending", None) (§4.2). An approval
+    """{seq: (value, event seq)}: the latest Standing event with seq <= w, else ("pending", None) (§4.2). A note that
+    an erasure (D89) redacted is ("retired", its last event): its parts are gone, so nothing can sign it or
+    fall back to pending, and no new Standing value exists. An approval
     that a person signed on the phone (an act event) counts only while the note's stored parts give the signed id
     (canonical.py, Astra review #19): an approval of other parts is not an approval of these, so the note is
     ("pending", that event)."""
-    rows = conn.execute("SELECT s.seq, e.value, e.seq, e.act FROM unnest(%s::bigint[]) AS s(seq) "
+    rows = conn.execute("SELECT s.seq, e.value, e.seq, e.act, n.erasure IS NOT NULL "
+                        "FROM unnest(%s::bigint[]) AS s(seq) "
                         "LEFT JOIN LATERAL (SELECT value, seq, act FROM standing_event WHERE note_seq = s.seq "
-                        "AND seq <= %s ORDER BY seq DESC LIMIT 1) e ON true", (list(seqs), w)).fetchall()
-    signed = {seq for seq, value, _, act in rows if value == "approved" and act is not None}
+                        "AND seq <= %s ORDER BY seq DESC LIMIT 1) e ON true "
+                        "LEFT JOIN note n ON n.seq = s.seq", (list(seqs), w)).fetchall()
+    signed = {seq for seq, value, _, act, gone in rows if value == "approved" and act is not None and not gone}
     whole = canonical.intact(conn, signed)
-    return {seq: ("pending" if value is None or (seq in signed and seq not in whole) else value, event)
-            for seq, value, event, _ in rows}
+    return {seq: ("retired" if gone else "pending" if value is None or (seq in signed and seq not in whole)
+                  else value, event) for seq, value, event, _, gone in rows}
 
 
 _COMPONENTS = """
@@ -754,13 +760,34 @@ def propose(conn, actor: Actor, args: dict, embedder: llmdap.Routed | None = Non
     allow_search, allow_ai, allow_train, books, found = _derive(conn, draft)                 # 6. dependencies
     licence = _licence_notice(conn, draft, found)                                            #    #143 notice
     excerpts = _excerpts(conn, draft)                                                        # 7. code excerpts
-    vector, vector_status = _embed(conn, embedder, actor, draft, allow_search, allow_ai, books)  # 8. embedding
+    gone = erasure.of_notes(conn, [draft.id]).get(draft.id)  # D89: the text of an erased note is never taken in again
+    vector, vector_status = (None, "skipped:erased") if gone else \
+        _embed(conn, embedder, actor, draft, allow_search, allow_ai, books)                 # 8. embedding
     journal = f"book:{draft.book}"
     stored, notice = origins.compute(actor, draft.origin_requested)
 
     def work():                                                                              # 9. transaction
         _lock(conn)
         again = _prior(conn, actor, draft.key) if draft.key else None
+        if gone:  # no write, no vector; a reader of the journal is told, a writer only gets the plain receipt
+            if journal in authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"]).objects("read"):
+                raise gate.Erased(gone)
+            if again:  # a retry of a write from before the erasure: the receipt that it had, as before
+                _same_request(again, draft)
+                origin, origin_notice = again[4], again[5]
+            else:
+                origin, origin_notice = stored, notice
+            request = {}
+            if origin_notice == origins.REFUSED and draft.origin_requested in origins.CONFIRMABLE:
+                from . import confirm  # as the normal receipt has it, with the same shape
+                if again:
+                    request = {"confirmation": confirm.receipt(conn, again[0], draft.ref)}
+                else:  # nothing is written: the same two keys, made now
+                    expires = conn.execute("SELECT now() + make_interval(hours => %s)", (confirm.hours(),)).fetchone()[0]
+                    request = {"confirmation": {"url": confirm.url(draft.ref), "expires_at": confirm._iso(expires)}}
+            minimal = {"ref": draft.ref, "status": "recorded", "origin": origin, "origin_notice": origin_notice,
+                       **request, **licence}
+            return minimal, again is not None, minimal, []
         if again:
             _same_request(again, draft)
             write_seq, seq, status, origin, origin_notice = again[0], again[1], "created" if again[2] else "existing", \

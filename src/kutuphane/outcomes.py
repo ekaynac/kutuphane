@@ -72,13 +72,17 @@ def record(conn, actor: Actor, args: dict) -> tuple[dict, bool]:
 
     def work():
         notes._lock(conn)
+        if target[0] == "note" and conn.execute("SELECT 1 FROM note WHERE book = %s AND id = %s AND erasure IS NOT NULL",
+                                                (book, target[2])).fetchone():
+            raise NotFound(f"no such note: {ref}")  # D89: also for a retry of an outcome written before the erasure
         again = _prior(conn, actor, key)
         if again:
             _same_request(again, digest)
             return {"ref": ref, "task_ref": task_ref, "result": result, "origin": again[1]}, True
         notes._check_limit(conn, actor)
         if target[0] == "note":
-            found = conn.execute("SELECT seq FROM note WHERE book = %s AND id = %s", (book, target[2])).fetchone()
+            found = conn.execute("SELECT seq FROM note WHERE book = %s AND id = %s AND erasure IS NULL",
+                                  (book, target[2])).fetchone()  # D89: no outcome of a redacted note
             if found is None:
                 raise NotFound(f"no such note: {ref}")
             item = (found[0], None, None, None, None)

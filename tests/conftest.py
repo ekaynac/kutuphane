@@ -20,7 +20,7 @@ def licensed(root: Path, train: str = "n") -> Path:
 TEST_DSN_ENV = "KUTUPHANE_TEST_DSN"
 # Migrations that add a column which today's write path fills, and that do not depend on the migrations after the
 # step under test: a test that writes with today's code into an old schema applies them first.
-WRITE_PATH_COLUMNS = ("046_caller_correlation.sql", "047_note_applies_to.sql")
+WRITE_PATH_COLUMNS = ("046_caller_correlation.sql", "047_note_applies_to.sql", "055_erasure.sql")  # 055: the readers ask for it
 
 
 def make_pdf(text: str) -> bytes:

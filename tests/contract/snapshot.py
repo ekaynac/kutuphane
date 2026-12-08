@@ -45,7 +45,8 @@ HERE = Path(__file__).parent
 SRC = Path(server.__file__).parent
 ISSUER, AUDIENCE, PUBLIC_URL = "https://idp.contract.test/", "kutuphane", "https://kutuphane.contract.test"
 # Command line, passkey web and dev-login messages are not part of the API or tool contract. Nor is `erasure.py`:
-# only the owner's command line reaches it (D89 S1; the readers that show an erasure to a caller come in S2).
+# only the owner's command line reaches it (D89). A text that a caller reads about an erasure (`not found: erased`,
+# the refusals of ingest, receive and export, `explain`) lives in the reader modules, which the snapshot covers.
 NOT_API = {"cli.py", "curatorweb.py", "passkey.py", "devauth.py", "erasure.py", "__init__.py"}
 
 

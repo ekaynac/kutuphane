@@ -437,9 +437,16 @@ def _contents_intact(conn, refs: list[str]) -> bool:
     for ref in refs:
         book, _, note_id = (ref or "").partition("@")
         row = conn.execute("SELECT seq FROM note WHERE book = %s AND id = %s", (book, note_id)).fetchone()
-        if row is None or canonical.canonical_of(conn, row[0])[0] != note_id:
+        if row is None or (canonical.erased(conn, row[0]) is None
+                           and canonical.canonical_of(conn, row[0])[0] != note_id):
             return False
     return True
+
+
+def _signs_erased(conn, refs: list[str]) -> bool:
+    """D89: one of the signed notes was redacted by an erasure. Its act stands; its parts are gone."""
+    return any(conn.execute("SELECT erasure IS NOT NULL FROM note WHERE book = %s AND id = %s",
+                            tuple((ref or "").partition("@")[::2])).fetchone() == (True,) for ref in refs)
 
 
 _STORED = ("SELECT a.seq, a.action, a.principal, a.credential_id, a.authenticator_data, a.client_data_json, "
@@ -479,9 +486,11 @@ def stored_act_problem(conn, cfg: Config, seq: int) -> str | None:
 def verify_acts(conn, cfg: Config, since: int = 0) -> dict:
     """Check every stored act again: the statement gives the challenge, the assertion verifies with UV against the
     stored passkey, the rows that name the act are exactly the ones its statement asks for, and each note that a
-    `standing` or `confirm` act signs still has the parts that give its signed id (problem `contents`)."""
+    `standing` or `confirm` act signs still has the parts that give its signed id (problem `contents`). An act of a
+    note that an erasure redacted (D89) is no problem: `erased` counts these acts (the key is there only when it is
+    above 0)."""
     rows = conn.execute(_STORED + " WHERE a.seq > %s ORDER BY a.seq", (since,)).fetchall()
-    problems = []
+    problems, erased = [], 0
     for seq, action, *rest in rows:
         if problem := _stored_problem(cfg, *rest):
             problems.append({"act": seq, "problem": problem})
@@ -494,4 +503,6 @@ def verify_acts(conn, cfg: Config, since: int = 0) -> dict:
             problems.append({"act": seq, "problem": "effects"})
         elif not _contents_intact(conn, _signed_notes(payload, action)):
             problems.append({"act": seq, "problem": "contents"})
-    return {"acts": len(rows), "problems": problems}
+        elif _signs_erased(conn, _signed_notes(payload, action)):
+            erased += 1
+    return {"acts": len(rows), "problems": problems, **({"erased": erased} if erased else {})}

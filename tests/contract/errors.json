@@ -22,6 +22,7 @@
     "decisions.ACTION": "export_decisions",
     "decisions.RESTRICTED_SOURCE": "EXISTS (SELECT 1 FROM book b JOIN policy_version p ON p.id = b.current_policy\n                WHERE b.slug = ANY(n.source_books) AND p.doc->>'sensitivity' = 'restricted')",
     "decisions.WITHHELD": "rights do not allow AI training (ai_input and train)",
+    "gate.ERASED": "not found: erased",
     "gate.SKILL_BLOCKED": "skill blocked by a scan (D71); only a curator clears it",
     "gate.SKILL_WITHHELD": "derived from a skill blocked by a scan (D71); only a curator clears it",
     "handling.KEY": "kutuphane/handling",
@@ -52,6 +53,7 @@
     "notes.WITHHELD": "rights do not allow AI input",
     "notes.WRITES_ENV": "KUTUPHANE_NOTE_WRITES_PER_DAY",
     "notesquery.CITES": "cites",
+    "notesquery.ERASED": "erased",
     "notesquery.LEFT": "left",
     "notesquery.WITHHELD": "rights do not allow AI input",
     "origin.REFUSED": "origin-claim-refused",
@@ -113,6 +115,11 @@
       "class": "Denied",
       "status": 403,
       "text": "forbidden"
+    },
+    {
+      "class": "Erased",
+      "status": 404,
+      "text": null
     },
     {
       "class": "PassageNotFound",
@@ -186,6 +193,7 @@
       "f\"approved_by must be a principal such as user:<name>, not {approved_by!r}\"",
       "f\"{book} is a journal: it has notes, never a published content version\"",
       "f\"{by} does not hold curate on book:{book}; the owner grants it first: \" f\"KUTUPHANE_CURATOR_DSN=... kutuphane grant book:{book} curate {by}\"",
+      "f\"{first.path}: erased ({gone[first.sha256]}): its bytes are not accepted\"",
       "f\"{table} {version_id} holds a different {column} than its id names: refusing to use it\""
     ],
     "coderepo.py": [
@@ -235,6 +243,7 @@
       "\"two notes joined by contradicts are never approved in one act\"",
       "f\"an act has 1..{MAX_ITEMS} items\"",
       "f\"an item is {{ref, to}}; to is one of {', '.join(notes_.STANDINGS)}\"",
+      "f\"erased ({gone}): {note_id} was erased and takes no act\"",
       "f\"no such note: {ref}\"",
       "f\"note-integrity: the stored parts of {note_id} do not give its id\"",
       "f\"{current} -> {item['to']} is not a Standing transition\"",
@@ -273,7 +282,8 @@
       "f\"{action}: revoked before delivery\"",
       "f\"{book}@{content_id}:{path}\"",
       "f\"{mode} on {obj}: revoked before delivery\"",
-      "f\"{mode} on {obj}: {d.reason}\""
+      "f\"{mode} on {obj}: {d.reason}\"",
+      "gone[entry[\"sha256\"]]"
     ],
     "gitorigin.py": [
       "f\"--commit {rev!r}: no such commit in {repo}\"",
@@ -447,7 +457,8 @@
       "f\"{kind} exists only as a creation link (propose_note links)\"",
       "f\"{name} must be a list of at most {limit}\"",
       "f\"{name} must be a string\"",
-      "f\"{name} must be non-empty without control characters\""
+      "f\"{name} must be non-empty without control characters\"",
+      "gone"
     ],
     "notesquery.py": [
       "\"a note is shown only after _verify\"",
@@ -538,6 +549,7 @@
       "\"unknown package format\"",
       "f\"--accept-finding {unused[0]} matches no finding of the package\"",
       "f\"enclosed {kstd.MANIFEST} is not valid: {exc}\"",
+      "f\"file {f['path']}: erased ({gone[f['sha256']]}): its bytes are not accepted\"",
       "f\"fingerprint mismatch: key is {actual}\"",
       "f\"import {import_id} is {row[0]}, not verified\"",
       "f\"manifest accepted_by.record must be 1..{RECORD_MAX} printable characters\"",
@@ -560,6 +572,7 @@
       "f\"{m.name!r}: only regular files are allowed\"",
       "f\"{m.name!r}: too large\"",
       "f\"{m.name!r}: unexpected member\"",
+      "f\"{sum(e['sha256'] in gone for e in state['files'])} file(s) erased \" f\"({', '.join(sorted(set(gone.values())))}): publish a version without them before export\"",
       "str(exc)"
     ],
     "passagemap.py": [
@@ -593,7 +606,8 @@
       "f\"k must be 1..{MAX_K}\"",
       "f\"origin must be one of {', '.join(kstd.ORIGINS)}\"",
       "f\"query must be 1..{MAX_QUERY_CHARS} characters\"",
-      "f\"{name} must be one or more names\""
+      "f\"{name} must be one or more names\"",
+      "row[6]"
     ],
     "server.py": [
       "\"JSON body required\"",
@@ -634,6 +648,7 @@
       "\"not a skill URI\"",
       "\"not the URI of a SKILL.md\"",
       "f\"{value}: {NO_AI_INPUT}\"",
+      "gone[digest]",
       "value"
     ],
     "skillscan.py": [

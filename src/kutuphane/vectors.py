@@ -95,7 +95,7 @@ _MISSING = """
 SELECT c.book, c.content_id, c.profile_id, c.path, c.ordinal, c.text
   FROM chunk c
   JOIN book b ON b.slug = c.book AND b.current_content = c.content_id AND b.current_profile = c.profile_id
- WHERE c.book = %s AND NOT EXISTS (
+ WHERE c.book = %s AND c.erasure IS NULL AND NOT EXISTS (
        SELECT 1 FROM chunk_vector v
         WHERE (v.book, v.content_id, v.profile_id, v.path, v.ordinal) = (c.book, c.content_id, c.profile_id, c.path,
                                                                          c.ordinal) AND v.model = %s)

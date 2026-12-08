@@ -27,7 +27,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route, request_response
 
-from . import agentfiles, authz, catalog, db, gate, ids, kstd, profiles, signing, skillscan
+from . import agentfiles, authz, catalog, db, erasure, gate, ids, kstd, profiles, signing, skillscan
 from .gate import Actor
 from .policy import check_policy
 from .source import MAX_FILE_BYTES, MAX_SOURCE_BYTES, TEXT_TYPES, AcceptedFinding, SourceError, read_file
@@ -55,6 +55,10 @@ class PackageError(ValueError):
     pass
 
 
+class ErasedFile(PackageError):
+    """The package lists a file whose bytes an erasure removed (D89): the receipt is refused and its bytes are not kept."""
+
+
 # --- export and pack --------------------------------------------------------------------------------------
 
 def export(conn, book: str, key, legal_basis: str | None = None) -> bytes:
@@ -69,6 +73,10 @@ def export(conn, book: str, key, legal_basis: str | None = None) -> bytes:
     infos = {e["path"]: info for e in state["files"]
              if (info := rights.info(book, state["content_id"], e["path"])) is not None}
     fields = _release(book, state["policy"], infos, legal_basis, [e["path"] for e in state["files"]])
+    gone = erasure.of_digests(conn, [e["sha256"] for e in state["files"]])
+    if gone:  # D89: the current version has files that an erasure removed; no package can be made of it
+        raise PackageError(f"{sum(e['sha256'] in gone for e in state['files'])} file(s) erased "
+                           f"({', '.join(sorted(set(gone.values())))}): publish a version without them before export")
     files = [(e["path"], catalog.read_file(conn, book, state["content_id"], e["path"])) for e in state["files"]]
     issuer = signing.fingerprint(key.public_key())
     with conn.transaction():
@@ -240,6 +248,17 @@ def _manifest(body: bytes) -> dict:
     return manifest
 
 
+def _holds_erased(conn, data: bytes) -> bool:
+    """D89: the package has a content member whose bytes an erasure removed (whatever else made it fail): its bytes
+    are not kept. A package that cannot be read as a tar cannot be checked: once any digest is erased, it is not kept
+    either (fail closed)."""
+    try:
+        members = _members(data)
+    except PackageError:
+        return conn.execute("SELECT EXISTS (SELECT 1 FROM erasure_item WHERE kind = 'digest')").fetchone()[0]
+    return bool(erasure.of_digests(conn, [ids.sha256_hex(d) for n, d in members.items() if n.startswith(CONTENT)]))
+
+
 def _verify(conn, members: dict[str, bytes], accept: frozenset = frozenset()) -> tuple[dict, list]:
     """Returns (manifest, source files). Raises PackageError with the first reason it is not acceptable. `accept`:
     the AcceptedFinding values of an approval (receipt accepts nothing)."""
@@ -266,7 +285,10 @@ def _verify(conn, members: dict[str, bytes], accept: frozenset = frozenset()) ->
     if names != {n for n in members if n.startswith(CONTENT)} or len(names) != len(listed):
         raise PackageError("package content does not match the manifest file list")
     files = []
+    gone = erasure.of_digests(conn, [f["sha256"] for f in listed])
     for f in listed:
+        if f["sha256"] in gone:  # D89: erased bytes are never taken in again
+            raise ErasedFile(f"file {f['path']}: erased ({gone[f['sha256']]}): its bytes are not accepted")
         data = members[CONTENT + f["path"]]
         if ids.sha256_hex(data) != f["sha256"] or len(data) != f["size"]:
             raise PackageError(f"{f['path']}: digest or size mismatch")
@@ -332,13 +354,22 @@ def _submitter(actor: Actor | None) -> tuple:
 
 
 def receive(conn, data: bytes, submitter: Actor | None = None) -> dict:
+    """The receipt of `_receive`, with the erasure lock held from the check of the erased digests to the write (D89):
+    an erasure that commits meanwhile waits for this transaction, and its own check then sees the stored package."""
+    with conn.transaction():
+        erasure.lock(conn)
+        return _receive(conn, data, submitter)
+
+
+def _receive(conn, data: bytes, submitter: Actor | None = None) -> dict:
     """Quarantine + verify + scan + diff. Never touches the catalog. Every outcome is recorded. `submitter`: the
     verified caller of `submit` (HTTP or MCP, #139); None for the CLI."""
     who = _submitter(submitter)
     try:
         manifest, files = _verify(conn, _members(data))
     except PackageError as exc:
-        kept = data if len(data) <= MAX_PACKAGE_BYTES else b""  # an oversized input is not stored, only refused
+        # an oversized input is not stored, only refused; nor is a package that holds erased bytes (D89)
+        kept = data if len(data) <= MAX_PACKAGE_BYTES and not _holds_erased(conn, data) else b""
         pid = conn.execute("INSERT INTO package_import (status, package, reasons, submitted_by, submitted_for, "
                            "submitted_channel, submitted_client_id) VALUES ('rejected', %s, %s, %s, %s, %s, %s) "
                            "RETURNING id", (kept, Jsonb([str(exc)]), *who)).fetchone()[0]

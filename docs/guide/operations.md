@@ -1185,6 +1185,29 @@ kutuphane erase verify
 
 The erasure does not reach backups, packages that were sent out earlier, model providers or LLMDAP.
 
+The database refuses to commit an erasure item (migration 056) while a row that it covers has no mark: for a digest, every passage of a version that lists it; for a note, an answer or an import, the row with that id. The record and the marks are written in one transaction. The same migration refuses, at its own commit, a blob, a passage or a note that is stored while a record names its digest or id, so a write that raced an erasure fails and can be run again. The owner can switch the checks off; `erase verify` still shows the record.
+
+**How every reader answers an erased item.** This version already knows an erasure record (a marked row, a digest or
+an id in `erasure_item`), so that nothing can come back after `erase run` arrives. The rule: a caller who may read the
+book is told; any other caller gets the refusal that he got before (nothing leaks).
+
+- `open_citation`, `read_document`, `GET /v1/citation`, `GET /v1/files/…`, a `skill://` read: `404` with the text
+  `not found: erased (er_…)`. The prefix `not found` stays. The access log keeps the same text as the reason.
+- `list_files`: the entry stays and has `erased: true` and `passages: 0`. `search_library` and `ask_library` never return
+  an erased passage (the text and the vector are gone, and the query leaves marked passages out).
+- `reopen_answer`, `job_result`: `body: null`, evidence `text: null` with `erased: true`, and `erased: {erasure, at}`.
+- `query_notes`, `neighbours`: a redacted note is `retired`, `text: null`, `withheld: "erased"`, `erased: "er_…"`. It is
+  never `pending`, not in the curator queue, and a curator act on it is refused. `kutuphane curator verify-acts` does
+  not count its signed act as a problem: the output has `erased: <n>` when there is such an act.
+- `kutuphane explain`: a model call whose answer was erased and that has no LLMDAP record has `llmdap_status` `erased`,
+  and `complete` does not count it as a gap. `erased` lists `{erasure, kind, ref}`. A call with no such erasure stays
+  `missing`.
+- `export` and `pack`: a current version with an erased file is refused: `N file(s) erased (er_…): publish a version
+  without them before export`. Publish a version without the file first.
+- Re-entry is refused: `ingest` (`<path>: erased (er_…): its bytes are not accepted`), `receive` (status `rejected`
+  with `file <path>: erased (er_…): its bytes are not accepted`; the package bytes are not kept), `note import`
+  (`line <n>: erased (er_…): its text is not accepted`) and `propose_note` (see [mcp.md](mcp.md#59-propose_note)).
+
 ## 11. Audit and logs
 
 ```sh
@@ -1194,7 +1217,7 @@ kutuphane explain <answer_id> --answer --llmdap-export audit.jsonl
 ```
 
 `whoami` reads the token from stdin and prints `principal` and `on_behalf_of`. `explain` prints `access`,
-`model_calls` and `complete` for our id or a caller's id (#156); rows have `correlation_id` and
+`model_calls`, `complete` and `erased` for our id or a caller's id (#156); rows have `correlation_id` and
 `caller_correlation_id`. `--llmdap-export` takes `llmdap-audit-export` JSONL; `complete` is `false` when a call has no
 LLMDAP record, except a call to a direct provider (`llmdap_status` `direct`: there is none to expect). The database
 keeps `access_event`, `model_call`, `answer`, `standing_event`; LLMDAP's signed chain is

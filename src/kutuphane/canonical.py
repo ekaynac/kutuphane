@@ -23,7 +23,7 @@ SELECT n.seq, n.id, n.kind, n.body, n.class_key, n.scope_repo, n.scope_branch, n
                  ELSE l.dst_book || '@' || l.dst_content_id || '/' || l.dst_profile_id || '/' || l.dst_path || '#'
                       || l.dst_ordinal END)
                FROM note_link l LEFT JOIN note d ON d.seq = l.dst_note WHERE l.src = n.seq AND l.creation),
-       n.applies_to
+       n.applies_to, (SELECT e.id FROM erasure e WHERE e.seq = n.erasure)
   FROM note n WHERE n.seq = ANY(%s)
 """
 
@@ -46,12 +46,20 @@ def canonical_of(conn, note_seq: int) -> tuple[str, dict]:
     row = conn.execute(_PARTS, ([note_seq],)).fetchone()
     if row is None:
         raise NotFound(f"no such note: {note_seq}")
-    return _computed(row[2:])
+    return _computed(row[2:-1])
+
+
+def erased(conn, note_seq: int) -> str | None:
+    """The erasure (er_…) that redacted the note (D89), or None: its parts are gone, its id and its records stay."""
+    row = conn.execute(_PARTS, ([note_seq],)).fetchone()
+    return row[-1] if row else None
 
 
 def intact(conn, seqs) -> set[int]:
-    """The notes among `seqs` whose stored parts give their stored id (one statement)."""
+    """The notes among `seqs` whose stored parts give their stored id (one statement). A redacted note (D89) has no
+    parts left to compare: it counts as intact, since its signed id and its records still stand and no text is
+    shown for it."""
     seqs = sorted(set(seqs))
     if not seqs:
         return set()
-    return {row[0] for row in conn.execute(_PARTS, (seqs,)) if _computed(row[2:])[0] == row[1]}
+    return {row[0] for row in conn.execute(_PARTS, (seqs,)) if row[-1] is not None or _computed(row[2:-1])[0] == row[1]}

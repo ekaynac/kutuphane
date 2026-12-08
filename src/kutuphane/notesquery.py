@@ -39,6 +39,7 @@ MAX_REFS = 50
 MAX_PATHS = 20
 RANK_NORMALIZATION = 4
 WITHHELD = "rights do not allow AI input"
+ERASED = "erased"  # `withheld` of a note that an erasure redacted (D89); its item also has `erased: er_…`
 
 
 def _dumps(obj) -> str:
@@ -101,6 +102,7 @@ class Note:
     rank: float = 0.0
     skill_blocked: bool = False  # depends on a blocked skill (read only for model readers)
     applies_to: dict | None = None  # the kstd Scope bound (#164)
+    erased: str | None = None    # D89: the erasure (er_…) that redacted the note; its text is gone
     w: int = 0
     standing: str = "pending"
     standing_seq: int | None = None
@@ -238,7 +240,7 @@ def watermark(conn) -> int:
         "SELECT greatest((SELECT max(seq) FROM note), (SELECT max(seq) FROM write_record), "
         "                (SELECT max(seq) FROM note_link), (SELECT max(seq) FROM standing_event), "
         "                (SELECT max(seq) FROM outcome), (SELECT max(seq) FROM origin_confirmation), "
-        "                (SELECT max(seq) FROM origin_withdrawal), 0)").fetchone()[0]
+        "                (SELECT max(seq) FROM origin_withdrawal), (SELECT max(seq) FROM erasure), 0)").fetchone()[0]
 
 
 _NOTES = """
@@ -251,7 +253,7 @@ SELECT n.seq, n.book, n.id, n.kind, n.body, n.class_key, n.scope_repo, n.scope_b
        CASE WHEN %(blocks)s THEN note_skill_blocked(n.seq) ELSE false END,
        (SELECT jsonb_build_object('by', e.set_by, 'at', e.at, 'act', e.act IS NOT NULL) FROM standing_event e
          WHERE e.note_seq = n.seq AND e.seq <= %(w)s ORDER BY e.seq DESC LIMIT 1),
-       n.applies_to
+       n.applies_to, (SELECT e.id FROM erasure e WHERE e.seq = n.erasure)
   FROM note n JOIN note_journal j ON j.seq = n.seq
  WHERE n.book = ANY(%(books)s::text[]) AND n.seq <= %(w)s
    AND (%(seqs)s::bigint[] IS NULL OR n.seq = ANY(%(seqs)s::bigint[]))
@@ -276,7 +278,7 @@ def _load(conn, books, w: int, paths: list, *, seqs=None, refs=None, kinds=None,
         "paths": files, "blocks": blocks}).fetchall()
     shown = origins.shown(conn, [r[0] for r in rows], w)  # docs/25 §7.6: a live R3 confirmation counts
     out = [Note(*r[:12], dict(zip(files, r[12])), origin=shown[r[0]][0], rank=float(r[13]), w=w,
-                skill_blocked=r[14], standing_event=r[15], applies_to=r[16],
+                skill_blocked=r[14], standing_event=r[15], applies_to=r[16], erased=r[17],
                 entered_by=shown[r[0]][1], confirmed_by=shown[r[0]][2]) for r in rows]
     standing = notes.effective_standing(conn, [n.seq for n in out], w)
     for n in out:
@@ -394,7 +396,9 @@ def _item(note: Note, is_current: bool, recurrence: int, graph: Graph, for_model
         if note.seq in (src, dst):
             links[type_] = links.get(type_, 0) + 1
     withheld = None
-    if for_model and not note.ai_input:
+    if note.erased:
+        withheld = ERASED
+    elif for_model and not note.ai_input:
         withheld = WITHHELD
     elif for_model and note.skill_blocked:
         withheld = gate.SKILL_WITHHELD
@@ -411,6 +415,8 @@ def _item(note: Note, is_current: bool, recurrence: int, graph: Graph, for_model
             "recurrence": recurrence, "links": {t: links[t] for t in notes.LINK_TYPES if t in links},
             "outcomes": outcomes,
             "citations": [_citation(k, ref, st) for k, ref, st in note.citations]}
+    if note.erased:  # D89: the key is there only for an erased note (the bytes of every other note stay)
+        item["erased"] = note.erased
     if note.standing == "retired":
         item["successor"] = _successor(note.seq, graph)
     return item

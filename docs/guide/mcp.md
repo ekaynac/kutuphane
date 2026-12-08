@@ -290,7 +290,9 @@ cover its journal and source books.
 **Errors:** `400` (`malformed passage handle: expected <book>@ct_…/pf_…/<path>#<n>; copy it from a search_library
 hit`; a context value), `403`, `404` (`not found: copy the complete citation handle from a search_library hit,
 including #<n>`: one text when the passage number, the file, the version or the profile does not exist; a book that
-you may not read gives `403` as before), `409`.
+you may not read gives `403` as before), `409`. A passage that a legal erasure removed gives `404` with
+`not found: erased (er_…)` (the id of the erasure record) to a caller who may read the book; any other caller gets
+the same refusal as before (D89, [operations.md](operations.md#legal-erasure-d89-271)).
 
 ### 5.3 `ask_library`
 
@@ -331,6 +333,10 @@ for the same user, or that user directly; `read` now on every source book; agent
 `record`, `text` (or `null` with `withheld`), `item`, `quoted_records`. **Errors:** `403` (another principal's
 answer, a source book not readable now), `404`.
 
+If an erasure removed the answer or a passage that it was made from (D89), `body` is `null`, the evidence `text` of an
+erased passage is `null` with `erased: true`, and the result has `erased: {"erasure": "er_…", "at"}`. `status` does
+not change. These keys are there only for an erased answer.
+
 ### 5.5 `read_document`
 
 Read a text file of one content version. **Needs:** `read` on the book; agent gate. A file in a skill folder stands
@@ -340,7 +346,8 @@ Arguments (all **req**): `book`, `content_id` (`ct_…`), `path` (relative; no `
 
 **Result:** the text, with labels. **Errors:** `400`
 (`not a text document; use search_library and open_citation for its passages` when the media type is not
-`text/markdown` or `text/plain`; an unsafe path), `403` (no right, or no AI input), `404`.
+`text/markdown` or `text/plain`; an unsafe path), `403` (no right, or no AI input), `404` (a file that a legal
+erasure removed gives `not found: erased (er_…)` to a caller who may read the book; D89).
 
 ### 5.6 `job_status`
 
@@ -402,6 +409,9 @@ gives the full receipt.
 
 **Minimal receipt** (no `read` on the journal): `{"ref", "status": "recorded", "origin", "origin_notice"}` plus
 `confirmation` and `licence_notice`. It does not tell if the note existed.
+
+If an erasure removed a note with the same text (D89), nothing is written and nothing is embedded again. A caller with
+`read` on the journal gets `404` with `not found: erased (er_…)`; a caller with only `propose` gets the minimal receipt.
 
 **Errors:** `400` (validation; `text refused: credential-like content (<rules>)`; a refused code citation, as
 `code citation refused: commit_not_published`), `403`, `404` (not a journal; a missing passage or note), `409`,
@@ -484,6 +494,8 @@ each dimension that its scope bounds; a code citation with a target must be `ver
 (counts), and `citations` (`{ref, status, moved_to, match}`).
 
 - A passage citation keeps its stored handle, with `status` as in `open_citation`; a re-index never drops it.
+- A note that a legal erasure removed (D89) is `retired` with `text: null`, `withheld: "erased"` and `erased: "er_…"`
+  (the key is there only for such a note). It is never `pending` and not in the curator queue.
 - A retired item has `successor` (or `null`). `acceptance`: `{kind, by, at}` (D85; also in `neighbours` and
   `open_citation`). An approved item has `kind` `curator_passkey` (a passkey act in curator web) or `operator_cli`
   (`kutuphane note standing`), `by` the approving curator (`user:…`) and `at` the time; any other item has `kind`
@@ -614,7 +626,8 @@ unreadable and a missing book give the same `forbidden`. One `list_files` audit 
 
 **Result:** `{"book", "content_id", "profile_id", "publication", "files", "next_cursor"}`. A file has `path`,
 `sha256`, `size`, `media_type`, `passages` and `item` (kstd: `issuer`, `origin`, `license`, `ai_use`,
-`personal_data`, `valid_from`, `valid_to`, `applies_to`, `current`, `scope`, …).
+`personal_data`, `valid_from`, `valid_to`, `applies_to`, `current`, `scope`, …). A file that a legal erasure removed
+stays in the list with `erased: true` and `passages` 0; the key is there only for such a file (D89).
 
 Sorted by path; `next_cursor` is `null` on the last page. `passages`: in the served profile (0: not indexed, for
 example quarantined or `ai_use.search` not `y`). `item`: as in `search_library`, `null` without `kstd.yaml` and for

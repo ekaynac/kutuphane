@@ -277,3 +277,57 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
         "warnings": [{"kind": "current_version", **c} for c in current],
     }
     return {**result, "plan_digest": hashlib.sha256(ids.canonical(result)).hexdigest()}
+
+
+# --- the readers (D89 S2): what an erasure took away, as a reader asks for it ----------------------------------
+
+def of_digests(conn, digests) -> dict[str, str]:
+    """{digest: er_…} of the digests that an erasure removed: their bytes are never accepted again."""
+    return dict(conn.execute("SELECT i.ref, e.id FROM erasure_item i JOIN erasure e ON e.seq = i.erasure "
+                             "WHERE i.kind = 'digest' AND i.ref = ANY(%s)", (sorted(set(digests)),)))
+
+
+def of_notes(conn, note_ids) -> dict[str, str]:
+    """{note id nt_…: er_…} of the notes that an erasure removed: their text is never accepted again."""
+    return dict(conn.execute("SELECT i.ref, e.id FROM erasure_item i JOIN erasure e ON e.seq = i.erasure "
+                             "WHERE i.kind = 'note' AND i.ref = ANY(%s)", (sorted(set(note_ids)),)))
+
+
+def named(conn, correlation_ids) -> list[dict]:
+    """[{erasure, kind, ref}] of the erased things that the requests `correlation_ids` touched: their answers, and
+    the files that their access events read (AT-09). Ids only; no content."""
+    ours = sorted(set(correlation_ids))
+    answers = conn.execute(
+        "SELECT e.id, 'answer', a.id FROM answer a JOIN erasure_item i ON i.kind = 'answer' AND i.ref = a.id "
+        "JOIN erasure e ON e.seq = i.erasure WHERE a.correlation_id = ANY(%s)", (ours,))
+    files = conn.execute(
+        "SELECT DISTINCT e.id, 'digest', i.ref FROM access_event a "
+        "JOIN content_version v ON v.book = substr(a.object, 6) AND v.id = a.content_id "
+        "CROSS JOIN LATERAL jsonb_array_elements(v.manifest) m "
+        "JOIN erasure_item i ON i.kind = 'digest' AND i.ref = m.value->>'sha256' "
+        "JOIN erasure e ON e.seq = i.erasure "
+        "WHERE a.correlation_id = ANY(%s) AND m.value->>'path' = a.path", (ours,))
+    return [{"erasure": er, "kind": kind, "ref": ref} for er, kind, ref in sorted({*answers, *files})]
+
+
+def erased_answers(conn, correlation_ids) -> set[str]:
+    """The correlation ids among `correlation_ids` of the requests that made an answer which an erasure removed."""
+    return {c for (c,) in conn.execute(
+        "SELECT a.correlation_id FROM answer a JOIN erasure_item i ON i.kind = 'answer' AND i.ref = a.id "
+        "WHERE a.correlation_id = ANY(%s)", (sorted(set(correlation_ids)),))}
+
+
+# The erasure (er_…) of a passage row aliased `{c}`: its own mark, else the record of the digest of its file. The record
+# decides, so a reader is right even when the row was not marked (yet).
+PASSAGE_ERASURE = ("coalesce((SELECT e.id FROM erasure e WHERE e.seq = {c}.erasure), "
+                   "(SELECT e.id FROM content_version v CROSS JOIN LATERAL jsonb_array_elements(v.manifest) m "
+                   " JOIN erasure_item i ON i.kind = 'digest' AND i.ref = m.value->>'sha256' "
+                   " JOIN erasure e ON e.seq = i.erasure WHERE v.book = {c}.book AND v.id = {c}.content_id "
+                   " AND m.value->>'path' = {c}.path LIMIT 1))")
+
+
+def lock(conn) -> None:
+    """The one transaction-level lock of erasure and re-entry (migration 056 takes it in its commit checks). Hold it from
+    the check to the write that the check guards: a decision that the record does not name something stays true until
+    the transaction ends."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('kutuphane-erasure', 0))")

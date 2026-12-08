@@ -60,7 +60,8 @@ def shown(conn, seqs, w: int | None) -> dict:
     """{seq: (origin, entered_by, confirmed_by)} at the watermark `w` (None: now), docs/25 §7.6. The latest
     confirmation with seq <= w counts unless a withdrawal with seq <= w removed it; then, and with no confirmation,
     the write-path value (entered_by and confirmed_by None). A withdrawal never brings back an older confirmation.
-    A live confirmation of a note whose stored parts no longer give the signed id shows `model` (D70)."""
+    A live confirmation of a note whose stored parts no longer give the signed id shows `model` (D70); a note that an
+    erasure redacted (D89) has no parts to compare and keeps what its records say, with no text shown."""
     seqs = sorted(set(seqs))
     if not seqs:
         return {}

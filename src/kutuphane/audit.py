@@ -8,7 +8,7 @@ to a direct OpenAI-compatible provider (D88) passes through no LLMDAP: `model_ca
 import json
 from pathlib import Path
 
-from . import llmdap
+from . import erasure, llmdap
 
 ACCESS_FIELDS = ("at", "correlation_id", "caller_correlation_id", "principal", "on_behalf_of", "action", "object",
                  "mode", "allowed", "reason", "policy_id", "grant_ids", "delegation_id", "content_id", "path",
@@ -52,14 +52,20 @@ def explain(conn, correlation_id: str, llmdap_records: list[dict]) -> dict:
         call["llmdap"] = sorted(by_id.get(call["derived_correlation_id"], []) if call["derived_correlation_id"] else [],
                                 key=lambda r: r.get("seq", 0))
         call["llmdap_status"] = _status(call)
+    ours = {r["correlation_id"] for r in (*access, *calls)}
+    gone = erasure.erased_answers(conn, ours)  # D89: a call whose answer was erased has no record to wait for
+    for call in calls:
+        if call["llmdap_status"] == "missing" and call["correlation_id"] in gone:
+            call["llmdap_status"] = "erased"
     return {"correlation_id": correlation_id, "found": bool(access or calls), "access": access,
-            "model_calls": calls, "complete": all(c["llmdap_status"] != "missing" for c in calls)}
+            "model_calls": calls, "complete": all(c["llmdap_status"] != "missing" for c in calls),
+            "erased": erasure.named(conn, ours)}
 
 
 def _status(call: dict) -> str:
     """complete: LLMDAP holds every record this call must have left; not_sent: provably never transmitted (our
     egress check refused it, or the connection was refused); direct: the call went to a direct provider, so there is
-    no LLMDAP record to expect; missing: anything else — including calls whose outcome is uncertain because the
+    no LLMDAP record to expect; erased: set by `explain` (D89), not here; missing: anything else — including calls whose outcome is uncertain because the
     connection broke after sending."""
     if (call["error"] or "").startswith("not_sent:"):
         return "not_sent"
