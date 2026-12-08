@@ -1031,3 +1031,19 @@ def test_a_new_plan_after_a_blocked_vacuum_does_not_report_ok(run_env, conn2, ke
     conn2.execute("COMMIT")
     plan = env.execute("SELECT summary->>'plan' FROM erasure").fetchone()[0]
     assert erase(env, key, plan=plan, **scope)["vacuum"] == "ok"  # the command of the earlier erasure checks it again
+
+
+def test_a_changed_type_in_a_copy_is_a_change(run_env, key, tmp_path):
+    env = run_env
+    erase(env, key, **scope_of(env))
+    external = tmp_path / "e.jsonl"
+    erasure.sync_external(env, external)
+    record = json.loads(external.read_text())
+    assert record["summary"]["blob"] == 1
+    for field, value in (("blob", True), ("chunk", float(record["summary"]["chunk"]))):
+        changed = {**record, "summary": {**record["summary"], field: value}}
+        assert changed == record  # Python calls 1, 1.0 and True equal; the hash does not
+        assert erasure.verify(env, key.public_key(), [changed])["problem"].startswith("content")
+        external.write_text(json.dumps(changed) + "\n")
+        with pytest.raises(ValueError, match="as the database holds them"):
+            erasure.sync_external(env, external)

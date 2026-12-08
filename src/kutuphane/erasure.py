@@ -72,6 +72,11 @@ def verify(conn, public=None, external: list[dict] | None = None) -> dict:
         return result
 
 
+def _same(a: dict, b: dict) -> bool:
+    """Equal as canonical JSON, which is what the hash covers: in Python `1 == True`, in the record they differ."""
+    return ids.canonical(a) == ids.canonical(b)
+
+
 def _external_problem(conn, external: list[dict]) -> str | None:
     listed = [r.get("id") for r in external]
     seqs = dict(conn.execute("SELECT id, seq FROM erasure WHERE id = ANY(%s)", (listed,)).fetchall())
@@ -82,7 +87,7 @@ def _external_problem(conn, external: list[dict]) -> str | None:
     if [seqs[r] for r in listed] != sorted(seqs[r] for r in listed) or len(set(listed)) != len(listed):
         return "order: the external copy does not list the records once each, in the order of the chain"
     for record in external:
-        if record != record_line(conn, record["id"]):
+        if not _same(record, record_line(conn, record["id"])):
             return f"content: record {record['id']} of the external copy differs from the record of the chain"
     return None
 
@@ -740,7 +745,7 @@ def sync_external(conn, path) -> int:
                 records, torn, newline = _parse_copy(source.read(), path)
             listed = [r.get("id") for r in records]
             todo = chain[len(listed):]
-            if (listed != chain[:len(listed)] or any(r != record_line(conn, r["id"]) for r in records)
+            if (listed != chain[:len(listed)] or any(not _same(r, record_line(conn, r["id"])) for r in records)
                     # a cut-off last line is the start of the next record of the chain, and nothing else
                     or (torn is not None and not (todo and _line(conn, todo[0]).startswith(torn[1])))):
                 raise ValueError(f"{path} is not the start of the chain of erasure records, once each, in order and as "
