@@ -18,9 +18,9 @@ BASES = ("kvkk_m7", "gdpr_17", "court_order", "contract", "other")
 FILE_SCOPE = re.compile(r"^(?P<book>[^/@]+)/(?P<path>.+)@(?P<content>[^@/]+)\Z")
 VERSION_SCOPE = re.compile(r"^(?P<book>[^/@]+)@(?P<content>[^@/]+)\Z")
 SHA256 = re.compile(r"^[0-9a-f]{64}\Z")
-# One text for a missing right and for an answer that does not exist: the caller cannot tell the two apart.
-REFUSED = ("refused: --by must hold curate on every book this erasure touches, and every named answer must exist; "
-           "nothing was planned")
+# One text for a missing right and for a digest or an answer that does not exist: the caller cannot tell the two apart.
+REFUSED = ("refused: --by must hold curate on every book this erasure touches, and every named digest and answer "
+           "must exist; nothing was planned")
 
 
 # --- the record -----------------------------------------------------------------------------------------------
@@ -149,6 +149,17 @@ def _files_of(conn, book: str, content_id: str, path: str | None = None) -> list
     return [r[0] for r in rows]
 
 
+def _held_digests(conn, digest_list) -> set[str]:
+    """The digests that a published version or a received package lists. A digest that nothing lists is refused like
+    one that lies in a book the caller may not touch, so the refusal does not tell the two apart."""
+    rows = conn.execute(
+        "SELECT e->>'sha256' FROM content_version cv CROSS JOIN LATERAL jsonb_array_elements(cv.manifest) e "
+        "WHERE e->>'sha256' = ANY(%(d)s) UNION SELECT f->>'sha256' FROM package_import p "
+        "CROSS JOIN LATERAL jsonb_array_elements(p.manifest -> 'files') f "
+        "WHERE p.erasure IS NULL AND f->>'sha256' = ANY(%(d)s)", {"d": digest_list})
+    return {r[0] for r in rows}
+
+
 def _count(conn, sql: str, args: dict) -> int:
     return conn.execute(sql, args).fetchone()[0]
 
@@ -205,6 +216,8 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
     answer_rows = conn.execute(_ANSWERS, arg).fetchall()
     missing = set(answers) - {r[0] for r in answer_rows}
     if missing:
+        raise PermissionError(REFUSED)
+    if set(digests) - _held_digests(conn, digest_list):
         raise PermissionError(REFUSED)
     imports = conn.execute("SELECT id, book FROM package_import p WHERE p.erasure IS NULL AND EXISTS ("
                            "SELECT 1 FROM jsonb_array_elements(p.manifest -> 'files') f WHERE f->>'sha256' = ANY(%s)) "

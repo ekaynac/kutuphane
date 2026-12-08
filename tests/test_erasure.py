@@ -34,8 +34,9 @@ def tar_of(members: dict[str, bytes], *, trailing: bytes = b"", uname: str = "")
 
 
 MANIFEST = {"book": "alfa"}
-CLEAN = tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": b"c2ln"})
-FULL = tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": b"c2ln", "content/index.md": b"personal data"})
+SIG = b"A" * 86 + b"=="
+CLEAN = tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": SIG})
+FULL = tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": SIG, "content/index.md": b"personal data"})
 
 
 def new_key(path):
@@ -182,8 +183,8 @@ def test_an_import_with_a_smaller_package_but_a_diff_or_findings_left_is_not_mar
     (tar_of({"MANIFEST.json": b"{}", "other.md": b"x"}), False),   # a member of another name
     (tar_of({"MANIFEST.json": b"{}"}, trailing=b"x" * 512), False),   # bytes after the end of the archive
     (tar_of({"MANIFEST.json": b"{}"})[:-1], False),             # not whole blocks
-    (tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": b"a name: Ayse Yilmaz"}), False),  # text in the sig
-    (tar_of({"MANIFEST.json": b'{"book": "beta"}', "MANIFEST.sig": b"c2ln"}), False),  # not the manifest of the row
+    (tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": b"AyseYilmaz"}), False),  # text in the sig
+    (tar_of({"MANIFEST.json": b'{"book": "beta"}', "MANIFEST.sig": SIG}), False),  # not the manifest of the row
     (tar_of({"MANIFEST.json": b'{"book": "alfa"}'}, uname="ayse"), False),  # text in a header field
     (CLEAN[:600] + b"x" + CLEAN[601:], False),  # a byte in the padding of the manifest
     (b"\x01", False)])
@@ -508,18 +509,20 @@ def test_kept_runbook_feedback_gets_the_mark_and_is_counted(conn, okf_dir):  # 0
 
 def test_a_plan_tells_nothing_about_what_lies_outside_the_books_of_the_caller(env):
     nobody = "user:niemand"  # holds curate nowhere
-    scope = {"by": nobody, "digests": ["0" * 64]}
-    empty = erasure.plan(env, **scope)
+    scope = {"by": nobody, "digests": ["0" * 64]}  # a digest that nothing lists
+    with pytest.raises(PermissionError) as empty:
+        erasure.plan(env, **scope)
     propose(env, mcp(), text="a note in a journal of another team", citations=[handle(env, "kitap")])
     env.execute("INSERT INTO package_import (status, package, reasons) VALUES ('rejected', '\\x01', '[\"x\"]')")
     env.execute("INSERT INTO access_event (correlation_id, principal, action, object, mode, allowed, reason) "
                 "VALUES ('c', 'user:x', 'read', 'book:kitap', 'read', true, 'r')")
-    again = erasure.plan(env, **scope)
-    assert again == empty and empty["counts"]["note"] == 0 and empty["review"] == []
-    passage = handle(env, "kitap")  # a digest that does hold a passage of a book: refused, nothing leaks
+    with pytest.raises(PermissionError) as again:
+        erasure.plan(env, **scope)
+    passage = handle(env, "kitap")  # a digest that a book lists: the same refusal, so nothing tells the two apart
     path = passage.split("/", 2)[2].rsplit("#", 1)[0]
-    with pytest.raises(PermissionError, match="^refused: --by must hold curate on every book this erasure touches"):
+    with pytest.raises(PermissionError) as listed:
         erasure.plan(env, by=nobody, digests=[digest_of(env, "kitap", path)])
+    assert str(empty.value) == str(again.value) == str(listed.value) == erasure.REFUSED
 
 
 def test_verify_reads_one_snapshot(conn, key, monkeypatch):
@@ -550,3 +553,16 @@ def test_plan_reads_one_snapshot(two_books, monkeypatch):
         c.execute("SHOW transaction_isolation").fetchone()[0]) or real(c, *a))
     erasure.plan(two_books, by=CURATOR, digests=[digest_of(two_books, "alfa", "index.md")])
     assert levels and set(levels) == {"repeatable read"}
+
+
+def test_a_digest_that_only_a_received_package_lists_is_planned_through_its_book(two_books):
+    authz.grant(two_books, "book:alfa", "curate", CURATOR)
+    digest = "ab" * 32
+    two_books.execute("INSERT INTO package_import (status, book, package, manifest) VALUES ('verified', 'alfa', '', %s)",
+                      (Jsonb({"files": [{"path": "neu.md", "sha256": digest, "size": 1}]}),))
+    out = erasure.plan(two_books, by=CURATOR, digests=[digest])
+    assert out["imports"] != [] and out["files"] == [] and out["counts"]["package_import"] == 1
+    two_books.execute("INSERT INTO package_import (status, book, package, manifest) VALUES ('verified', 'beta', '', %s)",
+                      (Jsonb({"files": [{"path": "neu.md", "sha256": "cd" * 32, "size": 1}]}),))
+    with pytest.raises(PermissionError):  # the book of that package is not one of the caller's
+        erasure.plan(two_books, by=CURATOR, digests=["cd" * 32])

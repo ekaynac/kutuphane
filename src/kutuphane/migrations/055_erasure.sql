@@ -44,7 +44,8 @@ CREATE TRIGGER erasure_item_append_only_truncate BEFORE TRUNCATE ON erasure_item
     FOR EACH STATEMENT EXECUTE FUNCTION erasure_append_only();
 
 -- A received package is a tar of MANIFEST.json, MANIFEST.sig and content/<path> members (packages.py). Its erased form
--- holds no content: no member but the first two, MANIFEST.json equal to the row's `manifest`, MANIFEST.sig only base64,
+-- holds no content: no member but the first two, MANIFEST.json equal to the row's `manifest`, MANIFEST.sig the base64 shape of a 64-byte
+-- Ed25519 signature (88 characters; SQL cannot check the signature itself),
 -- and every other byte of the header, the padding and the end of the archive zero or a plain octal digit. An empty
 -- tar (or no bytes at all) is clean. Read block by block: a 512-byte header, the data padded to 512, zero blocks.
 -- Any other shape (a long name, a PAX or GNU extension, a size in base 256, bytes after the end) is refused, so a
@@ -102,7 +103,7 @@ BEGIN
                 IF manifest IS NULL OR convert_from(body, 'UTF8')::jsonb IS DISTINCT FROM manifest THEN
                     RETURN false;
                 END IF;
-            ELSIF convert_from(body, 'UTF8') !~ '^[A-Za-z0-9+/=]{1,128}$' THEN
+            ELSIF convert_from(body, 'UTF8') !~ '^[A-Za-z0-9+/]{86}==$' THEN
                 RETURN false;
             END IF;
         EXCEPTION WHEN others THEN
