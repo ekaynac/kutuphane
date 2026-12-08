@@ -167,10 +167,9 @@ def deliver_file(conn, actor: Actor, book: str, content_id: str, path: str) -> b
     def fetch():
         if entry is None:
             raise NotFound(f"{book}@{content_id}:{path}")
-        data = catalog.read_file(conn, book, content_id, path)
-        if data is None and (gone := erasure.of_digests(conn, [entry["sha256"]])):
+        if gone := erasure.of_digests(conn, [entry["sha256"]]):  # D89: the record decides, not the missing bytes
             raise Erased(gone[entry["sha256"]])
-        return data
+        return catalog.read_file(conn, book, content_id, path)
     return guard(conn, actor, f"book:{book}", modes, fetch, action="read", content_id=content_id, path=path,
                  blocks_of=(lambda _data: whole) if whole else None)
 

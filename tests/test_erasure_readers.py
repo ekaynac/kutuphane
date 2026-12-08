@@ -309,3 +309,15 @@ def test_an_unreadable_package_is_not_kept_once_a_digest_is_erased(env, key):
     out = packages.receive(env, b"not a tar at all")
     assert out["status"] == "rejected"
     assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (out["id"],)).fetchone()[0]) == b""
+
+
+def test_the_record_decides_even_when_the_bytes_are_still_there(env, key):
+    """A restored backup or a half-done erasure may leave the blob: no reader hands it out."""
+    cid = content_id(env)
+    digest = digest_of(env, "kitap", RUNBOOK)
+    record(env, key, [{"kind": "digest", "ref": digest, "sha256": None}])
+    assert env.execute("SELECT count(*) FROM blob WHERE sha256 = %s", (digest,)).fetchone()[0] == 1
+    with pytest.raises(gate.Erased):
+        server.op_file(dsn(), Actor(U), "kitap", cid, RUNBOOK)
+    with pytest.raises(gate.Denied):  # no right: the old refusal
+        server.op_file(dsn(), Actor(B), "kitap", cid, RUNBOOK)

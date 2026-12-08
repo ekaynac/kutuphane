@@ -259,10 +259,10 @@ def read(conn, actor: Actor, value) -> tuple[bytes, str, dict]:
         if not _ai_input(kstd.Rights(conn), skill):
             raise gate.Denied(f"{value}: {NO_AI_INPUT}")
         digest = next(f for f in skill.files if f["path"] == path)["sha256"]
+        if gone := erasure.of_digests(conn, [digest]):  # D89: the record decides, not the missing bytes
+            raise gate.Erased(gone[digest])
         stored = conn.execute("SELECT data FROM blob WHERE sha256 = %s", (digest,)).fetchone()
         if stored is None:
-            if gone := erasure.of_digests(conn, [digest]):  # D89
-                raise gate.Erased(gone[digest])
             raise gate.NotFound(value)
         return skill, bytes(stored[0])
     skill, data = gate.guard(conn, actor, f"book:{book}", MODES, fetch, action="read", path=path,

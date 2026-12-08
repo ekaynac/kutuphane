@@ -34,9 +34,10 @@ section with one line for each consumer below, and each "unchanged" line has a g
 - **Check:** grep Kütüphane's `src/` for each changed string or key, and compare it with the lines above.
 - **Announce:** an issue in `ekaynac/nobetci-mcp` that names the PR.
 - **Since D89 S2 (legal erasure):** all additive. A redacted note comes as `standing: retired`, `text: null`,
-  `withheld: "erased"` and a new key `erased: "er_…"`. `propose_note`, `link_notes` and `record_outcome` on an erased
-  target, and `open_citation`, return `not found: erased (er_…)`: the prefix `not found` is the same, so the
-  classification by prefix does not change. The check for the next change: grep `memory.py` for `erased` and
+  `withheld: "erased"` and a new key `erased: "er_…"`. `open_citation` and `propose_note` (for a caller who may read the
+  journal) return `not found: erased (er_…)`; `link_notes`, `record_outcome` and a creation link to an erased note
+  return the plain `not found` (`no such note: …`). The prefix `not found` is the same, so the classification by
+  prefix does not change. The check for the next change: grep `memory.py` for `erased` and
   `withheld`.
 
 ### 2. Coding-harness sessions (omp, Claude Code, Codex)
