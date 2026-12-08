@@ -62,3 +62,7 @@ CREATE POLICY grant_tuple_app ON grant_tuple FOR ALL TO kutuphane_app
 DO $$ BEGIN
     EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, kutuphane_app', current_database());
 END $$;
+-- D89 (055): the erasure record and its items are written by the owner only (`kutuphane erase run`); the app reads
+-- them. A stored answer is written once and never changed or removed by the app; an erasure clears its body as owner.
+REVOKE INSERT, UPDATE, DELETE ON erasure, erasure_item FROM kutuphane_app;
+REVOKE UPDATE, DELETE ON answer FROM kutuphane_app;

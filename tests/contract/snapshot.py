@@ -44,8 +44,9 @@ from .helpers import stream_answer
 HERE = Path(__file__).parent
 SRC = Path(server.__file__).parent
 ISSUER, AUDIENCE, PUBLIC_URL = "https://idp.contract.test/", "kutuphane", "https://kutuphane.contract.test"
-# Command line, passkey web and dev-login messages are not part of the API or tool contract.
-NOT_API = {"cli.py", "curatorweb.py", "passkey.py", "devauth.py", "__init__.py"}
+# Command line, passkey web and dev-login messages are not part of the API or tool contract. Nor is `erasure.py`:
+# only the owner's command line reaches it (D89 S1; the readers that show an erasure to a caller come in S2).
+NOT_API = {"cli.py", "curatorweb.py", "passkey.py", "devauth.py", "erasure.py", "__init__.py"}
 
 
 def _verifier(tmp: Path) -> tuple[Verifier, object]:
