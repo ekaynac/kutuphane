@@ -43,6 +43,47 @@ CREATE TRIGGER erasure_item_append_only BEFORE UPDATE OR DELETE ON erasure_item
 CREATE TRIGGER erasure_item_append_only_truncate BEFORE TRUNCATE ON erasure_item
     FOR EACH STATEMENT EXECUTE FUNCTION erasure_append_only();
 
+-- A received package is a tar of MANIFEST.json, MANIFEST.sig and content/<path> members (packages.py). It holds no
+-- content when every member is one of the first two. Read block by block: a 512-byte header (name, size in octal),
+-- the data padded to 512, and zero blocks at the end. Anything else (a long name, a prefix, a PAX or GNU extension,
+-- a size in base 256, bytes after the end) is refused, so a package of another shape is never taken for clean.
+CREATE FUNCTION erasure_package_has_no_content(pkg bytea) RETURNS boolean LANGUAGE plpgsql IMMUTABLE
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    n integer := octet_length(pkg);
+    pos integer := 0;
+    hdr bytea;
+    member text;
+    size bigint;
+    c integer;
+BEGIN
+    IF n % 512 <> 0 THEN
+        RETURN false;
+    END IF;
+    WHILE pos < n LOOP
+        hdr := substring(pkg FROM pos + 1 FOR 512);
+        IF hdr = decode(repeat('00', 512), 'hex') THEN
+            RETURN encode(substring(pkg FROM pos + 1), 'hex') ~ '^0*$';
+        END IF;
+        member := split_part(encode(substring(hdr FROM 1 FOR 100), 'escape'), E'\\000', 1);
+        IF member NOT IN ('MANIFEST.json', 'MANIFEST.sig') OR get_byte(hdr, 345) <> 0
+           OR get_byte(hdr, 156) NOT IN (0, 48) OR get_byte(hdr, 124) >= 128 THEN
+            RETURN false;
+        END IF;
+        size := 0;
+        FOR i IN 124..134 LOOP
+            c := get_byte(hdr, i);
+            EXIT WHEN c NOT BETWEEN 48 AND 55;
+            size := size * 8 + (c - 48);
+        END LOOP;
+        pos := pos + 512 + ((size + 511) / 512) * 512;
+        IF pos > n THEN
+            RETURN false;
+        END IF;
+    END LOOP;
+    RETURN true;
+END $$;
+
 -- A row whose content an erasure replaced carries its erasure in `erasure`. A marked row is never changed or deleted,
 -- and the mark is set only by an UPDATE that clears the content of the row (never on insert, never on a row that
 -- keeps its content). A safety net, not the trust boundary: the owner can disable it, and the chain shows that.
@@ -68,8 +109,7 @@ BEGIN
     ELSIF TG_TABLE_NAME = 'answer' THEN
         cleared := NEW.body IS NULL;
     ELSIF TG_TABLE_NAME = 'package_import' THEN
-        cleared := octet_length(NEW.package) < octet_length(OLD.package) AND NEW.findings = '[]'::jsonb
-                   AND NEW.diff IS NULL;
+        cleared := erasure_package_has_no_content(NEW.package) AND NEW.findings = '[]'::jsonb AND NEW.diff IS NULL;
     ELSIF TG_TABLE_NAME = 'skill_frontmatter' THEN
         cleared := NEW.skills = '{}'::jsonb;
     ELSIF TG_TABLE_NAME = 'skill_scan' THEN

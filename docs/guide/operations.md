@@ -1175,8 +1175,10 @@ kutuphane erase verify
   signature of the installation key (`KUTUPHANE_SIGNING_KEY`, the key of the packages). It prints `ok` or the first
   `first_bad_seq`, and exits 1 when the chain is broken. Without the key, `verify` stops with an error. If the key is
   lost, `verify --links-only` checks links and hashes only and says that the signatures were not checked.
-  The database refuses to change, delete or truncate a record; the owner can still switch that off, and `verify`
-  finds it.
+  The database refuses to change, delete or truncate a record. The owner can switch that off; `verify` then finds a
+  record that was changed, one that was removed from the start or the middle, and one that was put in. It cannot find
+  that the last records, or all of them, were removed: a chain cut at the end is still a valid chain. Keep a copy of
+  the id of the last record outside the database to know (`erase run` will write one).
 
 The erasure does not reach backups, packages that were sent out earlier, model providers or LLMDAP.
 

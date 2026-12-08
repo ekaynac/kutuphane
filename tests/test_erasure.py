@@ -1,6 +1,8 @@
 """D89 (#271, S1): the erasure record, its guards, `erase plan` (read only) and `erase verify`."""
+import io
 import json
 import os
+import tarfile
 from datetime import datetime, timedelta, timezone
 from importlib.resources import files
 
@@ -19,6 +21,20 @@ from test_notes import J, allow, env, handle, journal, mcp, propose, row  # noqa
 CURATOR = "user:kurator"
 POLICY = make_policy(sensitivity="normal", egress="local_only", protection="standard")
 T0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+
+
+def tar_of(members: dict[str, bytes], *, trailing: bytes = b"") -> bytes:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mtime = len(data), 0
+            tar.addfile(info, io.BytesIO(data))
+    return out.getvalue() + trailing
+
+
+CLEAN = tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": b"c2ln"})
+FULL = tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": b"c2ln", "content/index.md": b"personal data"})
 
 
 def new_key(path):
@@ -152,11 +168,30 @@ def test_a_chunk_is_marked_only_while_its_text_is_cleared(env, key):
 
 def test_an_import_with_a_smaller_package_but_a_diff_or_findings_left_is_not_marked(env, key):
     seq = _record(env, key)
-    env.execute("INSERT INTO package_import (status, package, findings, diff) "
-                "VALUES ('rejected', '\\x0102030405', '[{}]', '[]')")
+    env.execute("INSERT INTO package_import (status, package, findings, diff) VALUES ('rejected', %s, '[{}]', '[]')",
+                (FULL,))
     for left in ("findings = '[{}]', diff = NULL", "findings = '[]', diff = '[]'"):
         with pytest.raises(psycopg.errors.RaiseException, match="cleared"):
-            env.execute(f"UPDATE package_import SET erasure = %s, package = '\\x01', {left}", (seq,))
+            env.execute(f"UPDATE package_import SET erasure = %s, package = %s, {left}", (seq, CLEAN))
+
+
+@pytest.mark.parametrize("package, clean", [
+    (CLEAN, True), (b"", True), (bytes(1024), True),
+    (FULL, False),                                              # a content member is still in the tar
+    (tar_of({"MANIFEST.json": b"{}", "other.md": b"x"}), False),   # a member of another name
+    (tar_of({"MANIFEST.json": b"{}"}, trailing=b"x" * 512), False),   # bytes after the end of the archive
+    (tar_of({"MANIFEST.json": b"{}"})[:-1], False),             # not whole blocks
+    (b"\x01", False)])
+def test_an_import_package_counts_as_cleared_only_when_it_holds_no_content_member(env, key, package, clean):
+    seq = _record(env, key)
+    env.execute("INSERT INTO package_import (status, package) VALUES ('rejected', %s)", (FULL,))
+    sql = "UPDATE package_import SET erasure = %s, package = %s"
+    if clean:
+        env.execute(sql, (seq, package))
+        assert env.execute("SELECT erasure FROM package_import").fetchone() == (seq,)
+    else:
+        with pytest.raises(psycopg.errors.RaiseException, match="cleared"):
+            env.execute(sql, (seq, package))
 
 
 def test_a_table_with_erased_rows_is_not_truncated(env, key):
@@ -176,13 +211,13 @@ def test_a_note_an_answer_and_an_import_are_marked_only_while_cleared(env, key):
     ref = propose(env, mcp(), text="a note to erase")["ref"]
     env.execute("INSERT INTO answer (id, correlation_id, principal, question, status, body) "
                 "VALUES ('a1', 'c', 'user:x', 'q', 'answered', 'text')")
-    env.execute("INSERT INTO package_import (status, package, findings, diff) VALUES ('rejected', '\\x0102030405', '[{}]', '[]')")
+    env.execute("INSERT INTO package_import (status, package, findings, diff) VALUES ('rejected', %s, '[{}]', '[]')", (FULL,))
     cases = [
         ("note", "id = %s", ref.split("@")[1], "body = '[erased]', tsv = NULL, search = false, ai_input = false, "
                                                  "options = NULL, choice = NULL"),
         ("answer", "id = %s", "a1", "body = NULL"),
         ("package_import", "id = %s", env.execute("SELECT id FROM package_import").fetchone()[0],
-         "package = '\\x01', findings = '[]', diff = NULL")]
+         "package = '\\x" + CLEAN.hex() + "', findings = '[]', diff = NULL")]
     for table, where, ident, cleared in cases:
         with pytest.raises(psycopg.errors.RaiseException, match="cleared"):
             env.execute(f"UPDATE {table} SET erasure = %s WHERE {where}", (seq, ident))
