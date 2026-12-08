@@ -546,7 +546,8 @@ def _unread_imports(conn, digests: list[str]) -> list[int]:
 def _holds(package: bytes, digests: set[str]) -> bool:
     """The package may keep an erased file: a regular member (any name) is one, data lies after the end of the archive,
     a member is sparse or claims more bytes than the package has (it is not opened: its size is not trusted), or it
-    cannot be read as a tar."""
+    cannot be read as a tar. A member that is itself an archive or a compressed stream (its first bytes say so) is not
+    opened: the package is cleared whole. A file that someone hid by other means (encoded, encrypted) cannot be found."""
     try:
         with tarfile.open(fileobj=io.BytesIO(package), mode="r:") as tar:
             for member in tar:
@@ -554,13 +555,26 @@ def _holds(package: bytes, digests: set[str]) -> bool:
                     if member.issparse() or member.size > len(package):
                         return True
                     digest, source = hashlib.sha256(), tar.extractfile(member)
+                    first = True
                     while chunk := source.read(1 << 20):
+                        if first and _is_container(chunk):
+                            return True
+                        first = False
                         digest.update(chunk)
                     if digest.hexdigest() in digests:
                         return True
             return bool(package[tar.offset:].strip(b"\0"))
     except UNREADABLE:
         return True
+
+
+# The first bytes of an archive or a compressed stream: gzip, bzip2, xz, zstd, zip, zlib; a tar has `ustar` at 257.
+_CONTAINER_MAGIC = (b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd", b"PK\x03\x04", b"PK\x05\x06",
+                    b"x\x01", b"x\x5e", b"x\x9c", b"x\xda")
+
+
+def _is_container(head: bytes) -> bool:
+    return head.startswith(_CONTAINER_MAGIC) or head[257:262] == b"ustar"
 
 
 def _manifest_only(package: bytes) -> bytes:
@@ -622,6 +636,7 @@ def _vacuum(conn, counts: dict, record_id: str | None) -> str:
     if not tables:
         return "ok"
     try:
+        sees_all = _sees_sessions(conn)
         xid = conn.execute("SELECT xmin::text FROM erasure WHERE id = %s", (record_id,)).fetchone()[0]
         holders = conn.execute(_HOLDERS, (xid,)).fetchone()[0] if int(xid) > 2 else 0  # 2: frozen, long ago
         for table in tables:
@@ -633,7 +648,18 @@ def _vacuum(conn, counts: dict, record_id: str | None) -> str:
     if holders:
         return (f"blocked: {holders} other session(s), slot(s) or prepared transaction(s) hold a snapshot from before "
                 "the erasure, so the old bytes stay in the files until they end; run the same command again then")
+    if not sees_all:
+        return ("unverified: this database role cannot see the snapshots of other sessions (it is not a superuser and "
+                "not a member of pg_read_all_stats), so it cannot tell whether old bytes stay in the files; grant "
+                "pg_read_all_stats to it and run the same command again")
     return "ok"
+
+
+def _sees_sessions(conn) -> bool:
+    """The role sees `backend_xmin` and `backend_xid` of the sessions of other roles (pg_stat_activity hides them
+    from a role that is neither a superuser nor a member of pg_read_all_stats, and the count would be zero)."""
+    return conn.execute("SELECT rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') FROM pg_roles "
+                        "WHERE rolname = current_user").fetchone()[0]
 
 
 # --- the external copy -----------------------------------------------------------------------------------------

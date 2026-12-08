@@ -1206,7 +1206,7 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   answer that used the passages (the question of the asker stays), a received package (it keeps `MANIFEST.json` and
   `MANIFEST.sig`, and a package that waited for approval is rejected), the skill front matter and scan findings of an
   erased `SKILL.md`, and the free note of kept runbook feedback. A received package that failed verification has no
-  manifest: `run` reads its tar and clears it when an erased file is in it anywhere (a member of any name, data after the end of the archive, a tar inside a member), when it holds data that the tar reader does not read, when a member is sparse or claims more bytes than the package holds (such a member is not opened), or when it cannot be read as a tar. A very short erased file can match by chance: such a package is cleared too. Every touched row gets the
+  manifest: `run` reads its tar and clears it when an erased file is in it anywhere (a member of any name, data after the end of the archive, a tar inside a member), when it holds data that the tar reader does not read, when a member is sparse or claims more bytes than the package holds (such a member is not opened), when a member is itself an archive or a compressed stream (gzip, bzip2, xz, zstd, zip, zlib, tar; it is not opened), or when it cannot be read as a tar. A file that someone hid in a package by other means (encoded or encrypted) cannot be found. A very short erased file can match by chance: such a package is cleared too. Every touched row gets the
   `erasure` mark.
 - **What stays:** the ids, the content hashes (digest, `nt_…` ids, answer and package hashes), the file names and
   paths in manifests and in the access log, the rights, origin and acceptance records, and the question of a stored
@@ -1234,11 +1234,15 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
 **The vacuum.** After the commit, `run` runs `VACUUM (FULL)` on each table that it changed, outside the transaction.
 A plain `VACUUM` is not enough: it frees the rows for reuse and leaves their bytes in the file. `VACUUM (FULL)` writes
 the table and its indexes anew, locks the table while it runs, and needs free disk for a copy. Plan the run for a quiet
-hour. `run` waits for a transaction that has the table open. `vacuum: ok` is printed only when no other session, replication slot or prepared transaction held a snapshot from
+hour. `run` waits for a transaction that has the table open.
+
+`vacuum: ok` is printed only when no other session, replication slot or prepared transaction holds a snapshot from
 before the erasure: such a snapshot keeps the old row versions, and their bytes, in the files whatever the vacuum does.
-Then the output says `vacuum: blocked` and exits 1: end that session (or wait for it), then run the same command
-again (it runs the vacuum again and changes nothing else). If the vacuum fails, the output says `vacuum: failed` and
-exits 1; run the same command again, or run `VACUUM (FULL)` by hand on the tables that it names.
+If one does, the output says `vacuum: blocked` and exits 1: end that session (or wait for it), then run the same
+command again (it runs the vacuum again and changes nothing else). A database role that is not a superuser and not a
+member of `pg_read_all_stats` cannot see the sessions of other roles: it gets `vacuum: unverified` (exit 1); grant it
+`pg_read_all_stats` and run the command again. If the vacuum fails, the output says `vacuum: failed` and exits 1; run
+the same command again, or run `VACUUM (FULL)` by hand on the tables that it names.
 
 **Check the physical result by hand (not part of the tests).** On a scratch copy: run the erasure, `CHECKPOINT`, then
 search the data directory for a distinctive string of the erased content (`grep -rl <string> $PGDATA`). Only the

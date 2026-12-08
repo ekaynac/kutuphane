@@ -962,3 +962,55 @@ def test_the_hash_of_an_erased_package_in_the_record_is_the_hash_of_its_bytes(ru
     erase(env, key, **scope_of(env))
     (recorded,) = env.execute("SELECT sha256 FROM erasure_item WHERE kind = 'import' AND ref = %s", (str(pid),)).fetchone()
     assert bytes(recorded) == hashlib.sha256(package).digest()
+
+
+@pytest.mark.parametrize("name, wrap", [
+    ("gzip", lambda b: __import__("gzip").compress(b)), ("bzip2", lambda b: __import__("bz2").compress(b)),
+    ("xz", lambda b: __import__("lzma").compress(b)), ("zlib", lambda b: __import__("zlib").compress(b)),
+    ("zip", lambda b: _zip(b)), ("tar", lambda b: tar_of({"a.md": b}))])
+def test_a_failed_package_with_the_file_inside_a_compressed_or_nested_archive_is_cleared(run_env, key, name, wrap):
+    env = run_env
+    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
+                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
+    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
+    pid = packages.receive(env, tar_of({**keep, f"inner.{name}": wrap(data)}))["id"]
+    other = packages.receive(env, tar_of({**keep, "picture.bin": b"\x89PNG plain bytes"}))["id"]
+    erase(env, key, **scope_of(env))
+    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
+    assert now[pid] == b"" and now[other] != b""
+
+
+def _zip(data: bytes) -> bytes:
+    import zipfile
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("a.md", data)
+    return out.getvalue()
+
+
+# --- a role that cannot see the other sessions cannot say ok ------------------------------------------------------------
+
+def test_a_role_that_cannot_see_other_sessions_snapshots_does_not_get_vacuum_ok(run_env, key, monkeypatch):
+    env = run_env
+    env.execute("DROP ROLE IF EXISTS kut_blind_t")
+    env.execute("CREATE ROLE kut_blind_t NOLOGIN")
+    try:
+        assert erasure._sees_sessions(env)  # the test role is a superuser
+        env.execute("SET ROLE kut_blind_t")
+        try:
+            assert not erasure._sees_sessions(env)
+        finally:
+            env.execute("RESET ROLE")
+        env.execute("GRANT pg_read_all_stats TO kut_blind_t")
+        env.execute("SET ROLE kut_blind_t")
+        try:
+            assert erasure._sees_sessions(env)
+        finally:
+            env.execute("RESET ROLE")
+    finally:
+        env.execute("DROP ROLE kut_blind_t")
+    monkeypatch.setattr(erasure, "_sees_sessions", lambda conn: False)
+    out = erase(env, key, **scope_of(env))
+    assert out["changed"] and out["vacuum"].startswith("unverified") and "pg_read_all_stats" in out["vacuum"]
+    monkeypatch.undo()
+    assert erase(env, key, **scope_of(env))["vacuum"] == "ok"  # a role that sees the sessions: the same command again
