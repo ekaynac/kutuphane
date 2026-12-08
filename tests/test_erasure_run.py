@@ -638,6 +638,23 @@ def test_the_external_copy_holds_every_record_once_in_chain_order_whenever_it_is
         erasure.sync_external(env, external)
 
 
+def test_a_failed_package_that_hides_the_file_after_the_end_of_the_archive_or_in_a_tar_inside_one_is_cleared(run_env,
+                                                                                                          key):
+    env = run_env
+    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
+                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
+    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
+    shapes = [tar_of(keep) + b"x" * 512 + data,                    # after the end of the archive
+              tar_of({**keep, "inner.tar": tar_of({"a.md": data})}),  # a tar inside a member: not the file itself
+              tar_of({**keep, "stuffed.bin": b"head" + data + b"tail"}),  # inside a larger member
+              tar_of(keep)]                                        # nothing erased: stays
+    pids = [packages.receive(env, shape)["id"] for shape in shapes]
+    erase(env, key, **scope_of(env))
+    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
+    assert [now[i] == b"" for i in pids] == [True, True, True, False]
+    assert all(data not in v for v in now.values())
+
+
 # --- the second run needs the right too, and every name of a file in a package -------------------------------------
 
 def test_the_same_plan_run_again_by_a_person_without_curate_is_refused(run_env, key):
@@ -676,3 +693,60 @@ def test_a_failed_package_that_holds_the_file_under_any_member_name_is_cleared(r
     now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
     assert [now[i] == b"" for i in pids] == [True, True, True, False]
     assert all(data not in v for v in now.values())
+
+
+# --- the external copy: two writers, a short write, a failed write ---------------------------------------------------
+
+def test_two_writers_of_a_new_external_copy_write_every_record_once(run_env, conn2, key, tmp_path):
+    env = run_env
+    erase(env, key, **scope_of(env, RUNBOOK))
+    erase(env, key, **scope_of(env, POLICY_FILE))
+    external = tmp_path / "e.jsonl"
+    written, errors = [], []
+
+    def go(conn):
+        try:
+            written.append(erasure.sync_external(conn, external))
+        except Exception as exc:  # noqa: BLE001 (reported below)
+            errors.append(exc)
+    threads = [threading.Thread(target=go, args=(c,)) for c in (env, conn2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errors and sorted(written) == [0, 2]
+    assert erasure.verify(env, key.public_key(), erasure.external_ids(external))["external"] == "ok"
+
+
+def test_a_short_write_is_finished_and_a_failed_write_is_repaired_by_the_next_run(run_env, key, tmp_path, monkeypatch):
+    env = run_env
+    erase(env, key, **scope_of(env, RUNBOOK))
+    erase(env, key, **scope_of(env, POLICY_FILE))
+    external = tmp_path / "e.jsonl"
+    real = os.write
+    calls = []
+
+    def short(fd, data):  # the disk takes ten bytes at a time
+        calls.append(1)
+        return real(fd, bytes(data)[:10])
+    monkeypatch.setattr(os, "write", short)
+    assert erasure.sync_external(env, external) == 2 and len(calls) > 2
+    monkeypatch.setattr(os, "write", real)
+    assert erasure.verify(env, key.public_key(), erasure.external_ids(external))["external"] == "ok"
+    external.unlink()
+
+    def full(fd, data):  # two thirds of the data, then the disk is full
+        real(fd, bytes(data)[:len(data) * 2 // 3])
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(os, "write", full)
+    with pytest.raises(OSError):
+        erasure.sync_external(env, external)
+    monkeypatch.setattr(os, "write", real)
+    with pytest.raises(ValueError):  # a torn last line is not read as a copy
+        erasure.external_ids(external)
+    assert erasure.sync_external(env, external) == 1  # the next run cuts the torn line and writes that record again
+    assert len(external.read_text().splitlines()) == 2
+    assert erasure.verify(env, key.public_key(), erasure.external_ids(external))["external"] == "ok"
+    external.write_bytes(external.read_bytes().rstrip(b"\n"))  # a whole last record that lacks its newline
+    erase(env, key, **scope_of(env, "index.md"))
+    assert erasure.sync_external(env, external) == 1 and len(external.read_text().splitlines()) == 3
