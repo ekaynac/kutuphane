@@ -23,16 +23,17 @@ POLICY = make_policy(sensitivity="normal", egress="local_only", protection="stan
 T0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
 
 
-def tar_of(members: dict[str, bytes], *, trailing: bytes = b"") -> bytes:
+def tar_of(members: dict[str, bytes], *, trailing: bytes = b"", uname: str = "") -> bytes:
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for name, data in members.items():
             info = tarfile.TarInfo(name)
-            info.size, info.mtime = len(data), 0
+            info.size, info.mtime, info.uname = len(data), 0, uname
             tar.addfile(info, io.BytesIO(data))
     return out.getvalue() + trailing
 
 
+MANIFEST = {"book": "alfa"}
 CLEAN = tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": b"c2ln"})
 FULL = tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": b"c2ln", "content/index.md": b"personal data"})
 
@@ -168,8 +169,8 @@ def test_a_chunk_is_marked_only_while_its_text_is_cleared(env, key):
 
 def test_an_import_with_a_smaller_package_but_a_diff_or_findings_left_is_not_marked(env, key):
     seq = _record(env, key)
-    env.execute("INSERT INTO package_import (status, package, findings, diff) VALUES ('rejected', %s, '[{}]', '[]')",
-                (FULL,))
+    env.execute("INSERT INTO package_import (status, package, findings, diff, manifest) "
+                "VALUES ('rejected', %s, '[{}]', '[]', %s)", (FULL, Jsonb(MANIFEST)))
     for left in ("findings = '[{}]', diff = NULL", "findings = '[]', diff = '[]'"):
         with pytest.raises(psycopg.errors.RaiseException, match="cleared"):
             env.execute(f"UPDATE package_import SET erasure = %s, package = %s, {left}", (seq, CLEAN))
@@ -181,10 +182,15 @@ def test_an_import_with_a_smaller_package_but_a_diff_or_findings_left_is_not_mar
     (tar_of({"MANIFEST.json": b"{}", "other.md": b"x"}), False),   # a member of another name
     (tar_of({"MANIFEST.json": b"{}"}, trailing=b"x" * 512), False),   # bytes after the end of the archive
     (tar_of({"MANIFEST.json": b"{}"})[:-1], False),             # not whole blocks
+    (tar_of({"MANIFEST.json": b'{"book": "alfa"}', "MANIFEST.sig": b"a name: Ayse Yilmaz"}), False),  # text in the sig
+    (tar_of({"MANIFEST.json": b'{"book": "beta"}', "MANIFEST.sig": b"c2ln"}), False),  # not the manifest of the row
+    (tar_of({"MANIFEST.json": b'{"book": "alfa"}'}, uname="ayse"), False),  # text in a header field
+    (CLEAN[:600] + b"x" + CLEAN[601:], False),  # a byte in the padding of the manifest
     (b"\x01", False)])
 def test_an_import_package_counts_as_cleared_only_when_it_holds_no_content_member(env, key, package, clean):
     seq = _record(env, key)
-    env.execute("INSERT INTO package_import (status, package) VALUES ('rejected', %s)", (FULL,))
+    env.execute("INSERT INTO package_import (status, package, manifest) VALUES ('rejected', %s, %s)",
+                (FULL, Jsonb(MANIFEST)))
     sql = "UPDATE package_import SET erasure = %s, package = %s"
     if clean:
         env.execute(sql, (seq, package))
@@ -211,7 +217,8 @@ def test_a_note_an_answer_and_an_import_are_marked_only_while_cleared(env, key):
     ref = propose(env, mcp(), text="a note to erase")["ref"]
     env.execute("INSERT INTO answer (id, correlation_id, principal, question, status, body) "
                 "VALUES ('a1', 'c', 'user:x', 'q', 'answered', 'text')")
-    env.execute("INSERT INTO package_import (status, package, findings, diff) VALUES ('rejected', %s, '[{}]', '[]')", (FULL,))
+    env.execute("INSERT INTO package_import (status, package, findings, diff, manifest) "
+                "VALUES ('rejected', %s, '[{}]', '[]', %s)", (FULL, Jsonb(MANIFEST)))
     cases = [
         ("note", "id = %s", ref.split("@")[1], "body = '[erased]', tsv = NULL, search = false, ai_input = false, "
                                                  "options = NULL, choice = NULL"),
@@ -409,8 +416,11 @@ def test_an_answer_that_used_the_passage_is_listed(env):
     out = erasure.plan(env, by=CURATOR, digests=[digest_of(env, "kitap", path)])
     assert out["answers"] == ["a1"] and out["counts"]["answer"] == 1
     assert erasure.plan(env, by=CURATOR, answers=["a1"])["answers"] == ["a1"]
-    with pytest.raises(ValueError, match="no such answer"):
+    with pytest.raises(PermissionError) as missing:  # a missing answer and a missing right look the same
         erasure.plan(env, by=CURATOR, answers=["zzz"])
+    with pytest.raises(PermissionError) as unauthorised:
+        erasure.plan(env, by="user:niemand", answers=["a1"])
+    assert str(missing.value) == str(unauthorised.value) == erasure.REFUSED
 
 
 # --- the commands ---------------------------------------------------------------------------------------------
@@ -523,7 +533,8 @@ def test_verify_reads_one_snapshot(conn, key, monkeypatch):
 
 def test_the_app_role_cannot_set_the_mark_even_on_a_cleared_row(db, key):
     seq = chain(db, key, 1)[0]
-    db.execute("INSERT INTO package_import (status, package) VALUES ('rejected', %s)", (FULL,))
+    db.execute("INSERT INTO package_import (status, package, manifest) VALUES ('rejected', %s, %s)",
+               (FULL, Jsonb(MANIFEST)))
     # the app role may update this table (the deploy grants give it UPDATE), so only the trigger stands in the way
     refused(db, "UPDATE package_import SET erasure = %s, package = %s", (seq, CLEAN), role=APP,
             error=psycopg.errors.RaiseException, match="only the owner")

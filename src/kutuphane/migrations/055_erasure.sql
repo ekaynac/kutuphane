@@ -43,11 +43,13 @@ CREATE TRIGGER erasure_item_append_only BEFORE UPDATE OR DELETE ON erasure_item
 CREATE TRIGGER erasure_item_append_only_truncate BEFORE TRUNCATE ON erasure_item
     FOR EACH STATEMENT EXECUTE FUNCTION erasure_append_only();
 
--- A received package is a tar of MANIFEST.json, MANIFEST.sig and content/<path> members (packages.py). It holds no
--- content when every member is one of the first two. Read block by block: a 512-byte header (name, size in octal),
--- the data padded to 512, and zero blocks at the end. Anything else (a long name, a prefix, a PAX or GNU extension,
--- a size in base 256, bytes after the end) is refused, so a package of another shape is never taken for clean.
-CREATE FUNCTION erasure_package_has_no_content(pkg bytea) RETURNS boolean LANGUAGE plpgsql IMMUTABLE
+-- A received package is a tar of MANIFEST.json, MANIFEST.sig and content/<path> members (packages.py). Its erased form
+-- holds no content: no member but the first two, MANIFEST.json equal to the row's `manifest`, MANIFEST.sig only base64,
+-- and every other byte of the header, the padding and the end of the archive zero or a plain octal digit. An empty
+-- tar (or no bytes at all) is clean. Read block by block: a 512-byte header, the data padded to 512, zero blocks.
+-- Any other shape (a long name, a PAX or GNU extension, a size in base 256, bytes after the end) is refused, so a
+-- package of another form is never taken for clean.
+CREATE FUNCTION erasure_package_has_no_content(pkg bytea, manifest jsonb) RETURNS boolean LANGUAGE plpgsql IMMUTABLE
 SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
     n integer := octet_length(pkg);
@@ -55,7 +57,10 @@ DECLARE
     hdr bytea;
     member text;
     size bigint;
+    padded bigint;
+    body bytea;
     c integer;
+    seen text[] := '{}';
 BEGIN
     IF n % 512 <> 0 THEN
         RETURN false;
@@ -66,20 +71,44 @@ BEGIN
             RETURN encode(substring(pkg FROM pos + 1), 'hex') ~ '^0*$';
         END IF;
         member := split_part(encode(substring(hdr FROM 1 FOR 100), 'escape'), E'\\000', 1);
-        IF member NOT IN ('MANIFEST.json', 'MANIFEST.sig') OR get_byte(hdr, 345) <> 0
-           OR get_byte(hdr, 156) NOT IN (0, 48) OR get_byte(hdr, 124) >= 128 THEN
+        IF member NOT IN ('MANIFEST.json', 'MANIFEST.sig') OR member = ANY(seen)
+           OR substring(hdr FROM 1 FOR 100) <> convert_to(member, 'UTF8') || decode(repeat('00', 100 - length(member)), 'hex')
+           OR encode(substring(hdr FROM 101 FOR 56), 'hex') !~ '^(3[0-7]|20|00)*$'      -- mode uid gid size mtime chksum
+           OR get_byte(hdr, 156) NOT IN (0, 48) OR get_byte(hdr, 124) >= 128
+           OR encode(substring(hdr FROM 158 FOR 100), 'hex') !~ '^0*$'                -- linkname
+           OR encode(substring(hdr FROM 258 FOR 8), 'hex') NOT IN ('0000000000000000', '7573746172003030', '7573746172202000')
+           OR encode(substring(hdr FROM 266 FOR 64), 'hex') !~ '^0*$'                 -- uname gname
+           OR encode(substring(hdr FROM 330 FOR 16), 'hex') !~ '^(3[0-7]|20|00)*$'    -- devmajor devminor
+           OR encode(substring(hdr FROM 346 FOR 167), 'hex') !~ '^0*$' THEN             -- prefix and the rest
             RETURN false;
         END IF;
+        seen := seen || member;
         size := 0;
         FOR i IN 124..134 LOOP
             c := get_byte(hdr, i);
             EXIT WHEN c NOT BETWEEN 48 AND 55;
             size := size * 8 + (c - 48);
         END LOOP;
-        pos := pos + 512 + ((size + 511) / 512) * 512;
-        IF pos > n THEN
+        padded := ((size + 511) / 512) * 512;
+        IF pos + 512 + padded > n THEN
             RETURN false;
         END IF;
+        body := substring(pkg FROM pos + 513 FOR size::integer);
+        IF encode(substring(pkg FROM pos + 513 + size::integer FOR (padded - size)::integer), 'hex') !~ '^0*$' THEN
+            RETURN false;
+        END IF;
+        BEGIN
+            IF member = 'MANIFEST.json' THEN
+                IF manifest IS NULL OR convert_from(body, 'UTF8')::jsonb IS DISTINCT FROM manifest THEN
+                    RETURN false;
+                END IF;
+            ELSIF convert_from(body, 'UTF8') !~ '^[A-Za-z0-9+/=]{1,128}$' THEN
+                RETURN false;
+            END IF;
+        EXCEPTION WHEN others THEN
+            RETURN false;
+        END;
+        pos := pos + 512 + padded::integer;
     END LOOP;
     RETURN true;
 END $$;
@@ -112,7 +141,7 @@ BEGIN
     ELSIF TG_TABLE_NAME = 'answer' THEN
         cleared := NEW.body IS NULL;
     ELSIF TG_TABLE_NAME = 'package_import' THEN
-        cleared := erasure_package_has_no_content(NEW.package) AND NEW.findings = '[]'::jsonb AND NEW.diff IS NULL;
+        cleared := erasure_package_has_no_content(NEW.package, NEW.manifest) AND NEW.findings = '[]'::jsonb AND NEW.diff IS NULL;
     ELSIF TG_TABLE_NAME = 'skill_frontmatter' THEN
         cleared := NEW.skills = '{}'::jsonb;
     ELSIF TG_TABLE_NAME = 'skill_scan' THEN

@@ -18,7 +18,9 @@ BASES = ("kvkk_m7", "gdpr_17", "court_order", "contract", "other")
 FILE_SCOPE = re.compile(r"^(?P<book>[^/@]+)/(?P<path>.+)@(?P<content>[^@/]+)\Z")
 VERSION_SCOPE = re.compile(r"^(?P<book>[^/@]+)@(?P<content>[^@/]+)\Z")
 SHA256 = re.compile(r"^[0-9a-f]{64}\Z")
-REFUSED = "refused: --by must hold curate on every book this erasure touches; nothing was planned"
+# One text for a missing right and for an answer that does not exist: the caller cannot tell the two apart.
+REFUSED = ("refused: --by must hold curate on every book this erasure touches, and every named answer must exist; "
+           "nothing was planned")
 
 
 # --- the record -----------------------------------------------------------------------------------------------
@@ -203,7 +205,7 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
     answer_rows = conn.execute(_ANSWERS, arg).fetchall()
     missing = set(answers) - {r[0] for r in answer_rows}
     if missing:
-        raise ValueError(f"no such answer: {sorted(missing)[0]}")
+        raise PermissionError(REFUSED)
     imports = conn.execute("SELECT id, book FROM package_import p WHERE p.erasure IS NULL AND EXISTS ("
                            "SELECT 1 FROM jsonb_array_elements(p.manifest -> 'files') f WHERE f->>'sha256' = ANY(%s)) "
                            "ORDER BY id", (digest_list,)).fetchall()

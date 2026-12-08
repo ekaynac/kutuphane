@@ -1160,7 +1160,8 @@ kutuphane erase verify
 - `--by` is a person (`user:<name>`). `agent:` and `role:` are refused. The person must hold `curate` on **every** book
   that the erasure touches. A file digest can be in many books, and a note derived from a passage lives in its own
   journal. If one of these books lacks the right, the plan is refused with exit code 3, and the refusal does not name
-  the book. Ask the owner to grant `curate` on all of them, or let a person who holds it order the erasure.
+  the book. An `--answer` id that does not exist is refused with the same text, so the refusal does not tell whether
+  an answer exists. Ask the owner to grant `curate` on all of them, or let a person who holds it order the erasure.
 - The scopes are: `--digest` (a file digest: every book and version that lists it), `--file` (the digest of one file),
   `--version` (every file digest of a version), `--note` and `--answer`. Each can be repeated.
 - `plan` writes nothing and shows no content. It prints counts per table, the digests, the `(book, content_id, path)`
