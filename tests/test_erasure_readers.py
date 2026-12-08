@@ -321,3 +321,9 @@ def test_the_record_decides_even_when_the_bytes_are_still_there(env, key):
         server.op_file(dsn(), Actor(U), "kitap", cid, RUNBOOK)
     with pytest.raises(gate.Denied):  # no right: the old refusal
         server.op_file(dsn(), Actor(B), "kitap", cid, RUNBOOK)
+
+
+def test_list_files_says_zero_passages_for_a_digest_that_only_the_record_names(env, key):
+    record(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", RUNBOOK), "sha256": None}])
+    files = {f["path"]: f for f in server.op_book_files(dsn(), Actor(U), "kitap")["files"]}
+    assert files[RUNBOOK]["erased"] is True and files[RUNBOOK]["passages"] == 0 and files[POLICY_FILE]["passages"] > 0

@@ -266,7 +266,7 @@ def files_page(conn, book: str, content_id: str, profile_id: str, cursor: str | 
         "WHERE c.book = %s AND c.id = %s AND (%s::text IS NULL OR m.entry->>'path' COLLATE \"C\" > %s) "
         "ORDER BY m.entry->>'path' COLLATE \"C\" LIMIT %s",
         (profile_id, book, content_id, cursor, cursor, limit))
-    return [{"path": p, "sha256": s, "size": n, "media_type": t, "passages": k, **({"erased": True} if gone else {})}
+    return [{"path": p, "sha256": s, "size": n, "media_type": t, "passages": 0 if gone else k, **({"erased": True} if gone else {})}
             for p, s, n, t, k, gone in rows]
 
 
