@@ -509,3 +509,37 @@ def test_http_reads_of_an_erased_file_are_404_with_the_text_for_a_reader_and_403
         for url, params in ((path, None), ("/v1/citation", {"handle": gone})):
             other = client.get(url, params=params, headers=bearer(keys, sub="mehmet"))
             assert other.status_code == 403 and other.json() == {"error": "forbidden"}
+
+
+# --- a write that raced the erasure ------------------------------------------------------------------------------
+
+def test_an_ingest_that_passed_its_check_before_the_erasure_committed_fails_at_its_own_commit(env, conn2, key, okf_dir,
+                                                                                            monkeypatch):
+    files = read_source(licensed(okf_dir))
+    digest = digest_of(env, "kitap", RUNBOOK)
+    monkeypatch.setattr(erasure, "of_digests", lambda *a: {})  # the check ran before the record was committed
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation, match="not stored again"):
+        with env.transaction():
+            catalog.publish(env, book="neu", title="neu", files=files, policy=LOCAL, profile=profiles.spec("chunked"))
+            erase_file(conn2, key, RUNBOOK)  # the other session commits the record and the marks
+    assert env.execute("SELECT count(*) FROM book WHERE slug = 'neu'").fetchone()[0] == 0
+    assert env.execute("SELECT count(*) FROM chunk WHERE book = 'neu'").fetchone()[0] == 0
+    assert env.execute("SELECT count(*) FROM blob WHERE sha256 = %s", (digest,)).fetchone()[0] == 0
+    assert RUNBOOK not in {h.citation.path for h in search.search(env, Actor(U), "doğrulanmış yedeği")}
+
+
+def test_a_note_written_while_its_text_is_erased_fails_at_its_own_commit_and_a_late_erasure_fails_too(env, conn2, key,
+                                                                                                   monkeypatch):
+    monkeypatch.setattr(erasure, "of_notes", lambda *a: {})
+    monkeypatch.setattr(notes, "_embed", lambda *a, **k: (None, "skipped:erased"))
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation, match="not stored again"):
+        with env.transaction():
+            ref = propose(env, mcp(), text="text that is erased meanwhile")["ref"]
+            with conn2.transaction():  # the record of that note id, committed by the other session
+                record(conn2, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
+    assert env.execute("SELECT count(*) FROM note").fetchone()[0] == 0
+    # the other order: the erasure commits second and finds an unmarked row that it covers: it fails and can be run again
+    ref = propose(env, mcp(), text="a note that stays")["ref"]
+    with pytest.raises(psycopg.errors.IntegrityConstraintViolation, match="not marked"):
+        with conn2.transaction():
+            record(conn2, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])

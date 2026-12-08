@@ -33,3 +33,36 @@ END $$;
 
 CREATE CONSTRAINT TRIGGER erasure_marks_complete AFTER INSERT ON erasure_item
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION erasure_marks_complete();
+
+-- The other direction, for a write that raced an erasure: a row that is born after (or while) a record names its
+-- digest or id is refused at ITS commit. A publication that passed the check of `catalog.publish` before the record
+-- was committed cannot store the bytes (blob), the passages of the file (chunk) or the text of the note again.
+-- With the check above, whichever of the two commits second fails and can be run again.
+CREATE FUNCTION erasure_no_reentry() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    again boolean;
+BEGIN
+    IF TG_TABLE_NAME = 'blob' THEN
+        again := EXISTS (SELECT 1 FROM erasure_item WHERE kind = 'digest' AND ref = NEW.sha256);
+    ELSIF TG_TABLE_NAME = 'note' THEN
+        again := EXISTS (SELECT 1 FROM erasure_item WHERE kind = 'note' AND ref = NEW.id);
+    ELSE
+        again := EXISTS (SELECT 1 FROM erasure_item i JOIN content_version v
+                           ON v.book = NEW.book AND v.id = NEW.content_id
+                          AND v.manifest @> jsonb_build_array(jsonb_build_object('path', NEW.path, 'sha256', i.ref))
+                         WHERE i.kind = 'digest');
+    END IF;
+    IF again THEN
+        RAISE EXCEPTION 'a % row of erased content is not stored again (D89)', TG_TABLE_NAME
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE CONSTRAINT TRIGGER erasure_no_reentry AFTER INSERT ON blob
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION erasure_no_reentry();
+CREATE CONSTRAINT TRIGGER erasure_no_reentry AFTER INSERT ON chunk
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION erasure_no_reentry();
+CREATE CONSTRAINT TRIGGER erasure_no_reentry AFTER INSERT ON note
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION erasure_no_reentry();
