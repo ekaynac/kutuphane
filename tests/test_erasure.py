@@ -566,3 +566,14 @@ def test_a_digest_that_only_a_received_package_lists_is_planned_through_its_book
                       (Jsonb({"files": [{"path": "neu.md", "sha256": "cd" * 32, "size": 1}]}),))
     with pytest.raises(PermissionError):  # the book of that package is not one of the caller's
         erasure.plan(two_books, by=CURATOR, digests=["cd" * 32])
+
+
+def test_a_package_without_a_book_cannot_be_planned_by_anyone(two_books):
+    digest = "ef" * 32
+    two_books.execute("INSERT INTO package_import (status, package, manifest) VALUES ('verified', '', %s)",
+                      (Jsonb({"files": [{"path": "neu.md", "sha256": digest, "size": 1}]}),))
+    for who in ("user:niemand", CURATOR):
+        authz.grant(two_books, "book:alfa", "curate", who)
+        with pytest.raises(PermissionError) as refused:
+            erasure.plan(two_books, by=who, digests=[digest])
+        assert str(refused.value) == erasure.REFUSED

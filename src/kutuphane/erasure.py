@@ -248,8 +248,10 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
         counts["runbook_feedback"] = _count(conn, _KEYED.format(table="runbook_feedback",
                                                                 where="t.erasure IS NULL AND t.note IS NOT NULL"), arg)
 
+    if any(r[1] is None for r in imports):  # no book to hold curate on: refused, fail closed
+        raise PermissionError(REFUSED)
     touched = ({k[0] for k in keys} | {r[1] for r in erased_notes} | {b for r in answer_rows for b in r[1]}
-               | {r[1] for r in imports if r[1]} | {m["book"] for m, _ in matches})
+               | {r[1] for r in imports} | {m["book"] for m, _ in matches})
     _require_curate(conn, by, touched)
     held = {b for b in {r[0] for r in review} if authz.direct(conn, by, f"book:{b}", "curate").allowed}
     deliveries = conn.execute(
