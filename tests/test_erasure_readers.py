@@ -327,3 +327,13 @@ def test_list_files_says_zero_passages_for_a_digest_that_only_the_record_names(e
     record(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", RUNBOOK), "sha256": None}])
     files = {f["path"]: f for f in server.op_book_files(dsn(), Actor(U), "kitap")["files"]}
     assert files[RUNBOOK]["erased"] is True and files[RUNBOOK]["passages"] == 0 and files[POLICY_FILE]["passages"] > 0
+
+
+def test_a_citation_of_a_file_that_only_the_record_names_is_erased_for_a_reader(env, key):
+    gone = passage(env, RUNBOOK)
+    _, er = record(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", RUNBOOK), "sha256": None}])
+    with pytest.raises(gate.Erased) as caught:
+        server.op_citation(dsn(), Actor(U), gone)
+    assert caught.value.erasure == er
+    with pytest.raises(gate.Denied):
+        server.op_citation(dsn(), Actor(B), gone)

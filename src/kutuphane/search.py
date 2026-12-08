@@ -344,7 +344,11 @@ def search(conn, actor: Actor, query: str, k: int = DEFAULT_K, attempts: int = 2
 def open_citation(conn, actor: Actor, citation: Citation) -> Hit:
     """The stored passage of exactly that version and profile; rights are checked as of now."""
     row = conn.execute("SELECT page, start_char, end_char, text, instruction, line, "
-                       "(SELECT e.id FROM erasure e WHERE e.seq = chunk.erasure) FROM chunk WHERE book = %s AND "
+                       "coalesce((SELECT e.id FROM erasure e WHERE e.seq = chunk.erasure), "  # the mark, else the record of the file
+                       "(SELECT e.id FROM content_version v CROSS JOIN LATERAL jsonb_array_elements(v.manifest) m "
+                       " JOIN erasure_item i ON i.kind = 'digest' AND i.ref = m.value->>'sha256' "
+                       " JOIN erasure e ON e.seq = i.erasure WHERE v.book = chunk.book AND v.id = chunk.content_id "
+                       " AND m.value->>'path' = chunk.path LIMIT 1)) FROM chunk WHERE book = %s AND "
                        "content_id = %s AND profile_id = %s AND path = %s AND ordinal = %s",
                        (citation.book, citation.content_id, citation.profile_id, citation.path,
                         citation.ordinal)).fetchone()
