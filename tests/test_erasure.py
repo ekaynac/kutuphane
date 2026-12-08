@@ -9,9 +9,11 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from conftest import TEST_DSN_ENV
-from kutuphane import authz, catalog, cli, db, erasure, profiles, signing
+from kutuphane import authz, catalog, cli, erasure, profiles, signing
+from kutuphane import db as dbmod
 from kutuphane.policy import make_policy
 from kutuphane.source import read_source
+from test_curation_db import APP, db, refused, run  # noqa: F401 (db is a fixture)
 from test_notes import J, allow, env, handle, journal, mcp, propose, row  # noqa: F401 (env is a fixture)
 
 CURATOR = "user:kurator"
@@ -84,17 +86,24 @@ def test_055_applies_on_a_database_at_054_with_data(conn, okf_dir):
     conn.execute("INSERT INTO answer (id, correlation_id, principal, question, status, body) "
                  "VALUES ('a1', 'c', 'user:x', 'q', 'answered', 'text')")
     chunks = conn.execute("SELECT count(*) FROM chunk").fetchone()[0]
-    assert chunks > 0 and db.migrate(conn) == ["055_erasure.sql"]
+    assert chunks > 0 and dbmod.migrate(conn) == ["055_erasure.sql"]
     assert conn.execute("SELECT count(*) FROM chunk WHERE erasure IS NULL").fetchone()[0] == chunks
     assert conn.execute("SELECT erasure, body FROM answer").fetchone() == (None, "text")
     catalog.publish(conn, book="kitap2", title="kitap2", files=read_source(okf_dir), policy=POLICY,  # old paths run
                     profile=profiles.spec("chunked"))
 
 
-def test_the_app_role_cannot_write_the_record(conn):
-    sql = (files("kutuphane").parent.parent / "deploy" / "db-roles.sql").read_text(encoding="utf-8")
-    assert "REVOKE INSERT, UPDATE, DELETE ON erasure, erasure_item FROM kutuphane_app" in sql
-    assert "REVOKE UPDATE, DELETE ON answer FROM kutuphane_app" in sql
+def test_the_app_role_reads_the_record_and_writes_neither_it_nor_a_stored_answer(db, key):
+    chain(db, key, 1)
+    db.execute("INSERT INTO answer (id, correlation_id, principal, question, status, body) "
+               "VALUES ('a1', 'c', 'user:x', 'q', 'answered', 'text')")
+    assert run(db, "SELECT count(*) FROM erasure", role=APP) == (1,)
+    run(db, "INSERT INTO answer (id, correlation_id, principal, question, status) "
+            "VALUES ('a2', 'c', 'user:x', 'q', 'not_in_library')", role=APP)  # asking still works
+    for sql in ("UPDATE answer SET body = NULL", "DELETE FROM answer", "UPDATE erasure SET basis = 'other'",
+                "DELETE FROM erasure", "UPDATE erasure_item SET ref = 'x'",
+                "INSERT INTO erasure_item (erasure, kind, ref) VALUES (1, 'digest', 'x')"):
+        refused(db, sql, role=APP, error=psycopg.errors.InsufficientPrivilege)
 
 
 # --- guards ---------------------------------------------------------------------------------------------------
@@ -141,18 +150,39 @@ def test_a_chunk_is_marked_only_while_its_text_is_cleared(env, key):
                     "''::tsvector, %s FROM chunk LIMIT 1", (seq,))
 
 
+def test_an_import_with_a_smaller_package_but_a_diff_or_findings_left_is_not_marked(env, key):
+    seq = _record(env, key)
+    env.execute("INSERT INTO package_import (status, package, findings, diff) "
+                "VALUES ('rejected', '\\x0102030405', '[{}]', '[]')")
+    for left in ("findings = '[{}]', diff = NULL", "findings = '[]', diff = '[]'"):
+        with pytest.raises(psycopg.errors.RaiseException, match="cleared"):
+            env.execute(f"UPDATE package_import SET erasure = %s, package = '\\x01', {left}", (seq,))
+
+
+def test_a_table_with_erased_rows_is_not_truncated(env, key):
+    seq = _record(env, key)
+    env.execute("INSERT INTO answer (id, correlation_id, principal, question, status, body) "
+                "VALUES ('a1', 'c', 'user:x', 'q', 'answered', 'text')")
+    env.execute("TRUNCATE answer CASCADE")  # nothing is erased yet: the guard stays out of the way
+    env.execute("INSERT INTO answer (id, correlation_id, principal, question, status, body) "
+                "VALUES ('a1', 'c', 'user:x', 'q', 'answered', 'text')")
+    env.execute("UPDATE answer SET erasure = %s, body = NULL", (seq,))
+    with pytest.raises(psycopg.errors.RaiseException, match="never truncated"):
+        env.execute("TRUNCATE answer CASCADE")
+
+
 def test_a_note_an_answer_and_an_import_are_marked_only_while_cleared(env, key):
     seq = _record(env, key)
     ref = propose(env, mcp(), text="a note to erase")["ref"]
     env.execute("INSERT INTO answer (id, correlation_id, principal, question, status, body) "
                 "VALUES ('a1', 'c', 'user:x', 'q', 'answered', 'text')")
-    env.execute("INSERT INTO package_import (status, package, findings) VALUES ('rejected', '\\x0102030405', '[{}]')")
+    env.execute("INSERT INTO package_import (status, package, findings, diff) VALUES ('rejected', '\\x0102030405', '[{}]', '[]')")
     cases = [
         ("note", "id = %s", ref.split("@")[1], "body = '[erased]', tsv = NULL, search = false, ai_input = false, "
                                                  "options = NULL, choice = NULL"),
         ("answer", "id = %s", "a1", "body = NULL"),
         ("package_import", "id = %s", env.execute("SELECT id FROM package_import").fetchone()[0],
-         "package = '\\x01', findings = '[]'")]
+         "package = '\\x01', findings = '[]', diff = NULL")]
     for table, where, ident, cleared in cases:
         with pytest.raises(psycopg.errors.RaiseException, match="cleared"):
             env.execute(f"UPDATE {table} SET erasure = %s WHERE {where}", (seq, ident))
@@ -352,7 +382,7 @@ def test_an_answer_that_used_the_passage_is_listed(env):
 
 @pytest.fixture
 def owner_cli(conn, monkeypatch):
-    monkeypatch.setenv(db.CURATOR_DSN_ENV, os.environ[TEST_DSN_ENV])
+    monkeypatch.setenv(dbmod.CURATOR_DSN_ENV, os.environ[TEST_DSN_ENV])
     monkeypatch.delenv(signing.KEY_ENV, raising=False)
 
 
@@ -381,6 +411,11 @@ def test_erase_verify_command(conn, key, owner_cli, monkeypatch, tmp_path, capsy
     monkeypatch.setenv(signing.KEY_ENV, str(other))
     assert cli.main(["erase", "verify"]) == 1
     assert json.loads(capsys.readouterr().out)["problem"].startswith("signature")
+    monkeypatch.delenv(signing.KEY_ENV)  # no key: verify does not pass for less than it checks
+    assert cli.main(["erase", "verify"]) == 2
+    assert signing.KEY_ENV in capsys.readouterr().err
+    assert cli.main(["erase", "verify", "--links-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["signatures"].startswith("not checked")
 
 
 def test_a_skill_folder_and_kept_runbook_feedback_are_counted(conn, tmp_path):
@@ -419,7 +454,7 @@ def test_kept_runbook_feedback_gets_the_mark_and_is_counted(conn, okf_dir):  # 0
     conn.execute("INSERT INTO runbook_feedback (correlation_id, book, content_id, path, outcome, principal, note) "
                  "VALUES ('c', 'alfa', %s, 'runbook/yedek-geri-yukleme.md', 'failed', 'user:x', 'secret remark')",
                  (content,))
-    db.migrate(conn)
+    dbmod.migrate(conn)
     assert conn.execute("SELECT erasure FROM runbook_feedback").fetchone() == (None,)
     authz.grant(conn, "book:alfa", "curate", CURATOR)
     out = erasure.plan(conn, by=CURATOR, files=[f"alfa/runbook/yedek-geri-yukleme.md@{content}"])

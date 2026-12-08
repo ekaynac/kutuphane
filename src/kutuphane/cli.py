@@ -734,10 +734,10 @@ def cmd_erase_plan(conn, args) -> int:
     return 0
 
 
-def cmd_erase_verify(conn, _args) -> int:
-    """D89: walk the chain of erasure records. Signatures are checked with the installation key, when it is set."""
-    public = signing.load_private().public_key() if os.environ.get(signing.KEY_ENV) else None
-    result = erasure.verify(conn, public)
+def cmd_erase_verify(conn, args) -> int:
+    """D89: walk the chain of erasure records and check the signatures with the installation key
+    (KUTUPHANE_SIGNING_KEY). `--links-only` checks links and hashes alone, for a key that is lost (it says so)."""
+    result = erasure.verify(conn, None if args.links_only else signing.load_private().public_key())
     _print(result)
     return 0 if result["ok"] else 1
 
@@ -1065,6 +1065,8 @@ def parser() -> argparse.ArgumentParser:
     ep.add_argument("--answer", action="append", default=[], help="a stored answer id; repeatable")
     ep.set_defaults(fn=cmd_erase_plan, curator_db=True)
     ev = ersub.add_parser("verify", help="check the chain of erasure records: hashes and signatures; exit 1 if broken")
+    ev.add_argument("--links-only", action="store_true",
+                    help="check links and hashes, not the signatures (the installation key is lost); says so")
     ev.set_defaults(fn=cmd_erase_verify, curator_db=True)
     cu = sub.add_parser("curator", help="curator web: passkeys and acts (docs/25; needs KUTUPHANE_CURATOR_DSN)")
     cusub = cu.add_subparsers(dest="curator_cmd", required=True)

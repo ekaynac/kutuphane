@@ -68,7 +68,8 @@ BEGIN
     ELSIF TG_TABLE_NAME = 'answer' THEN
         cleared := NEW.body IS NULL;
     ELSIF TG_TABLE_NAME = 'package_import' THEN
-        cleared := octet_length(NEW.package) < octet_length(OLD.package) AND NEW.findings = '[]'::jsonb;
+        cleared := octet_length(NEW.package) < octet_length(OLD.package) AND NEW.findings = '[]'::jsonb
+                   AND NEW.diff IS NULL;
     ELSIF TG_TABLE_NAME = 'skill_frontmatter' THEN
         cleared := NEW.skills = '{}'::jsonb;
     ELSIF TG_TABLE_NAME = 'skill_scan' THEN
@@ -80,6 +81,20 @@ BEGIN
         RAISE EXCEPTION 'the erasure mark of a % row is set only while its content is cleared (D89)', TG_TABLE_NAME;
     END IF;
     RETURN NEW;
+END $$;
+
+-- TRUNCATE does not run row triggers, so a table with marked rows refuses it.
+CREATE FUNCTION erasure_mark_truncate() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    marked boolean;
+BEGIN
+    EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I WHERE erasure IS NOT NULL)', TG_TABLE_SCHEMA, TG_TABLE_NAME)
+        INTO marked;
+    IF marked THEN
+        RAISE EXCEPTION 'a % with erased rows is never truncated (D89)', TG_TABLE_NAME;
+    END IF;
+    RETURN NULL;
 END $$;
 
 DO $$
@@ -98,5 +113,7 @@ BEGIN
                        'EXECUTE FUNCTION erasure_mark_guard()', t);
         EXECUTE format('CREATE TRIGGER erasure_mark_delete BEFORE DELETE ON %I FOR EACH ROW '
                        'WHEN (OLD.erasure IS NOT NULL) EXECUTE FUNCTION erasure_mark_guard()', t);
+        EXECUTE format('CREATE TRIGGER erasure_mark_truncate BEFORE TRUNCATE ON %I FOR EACH STATEMENT '
+                       'EXECUTE FUNCTION erasure_mark_truncate()', t);
     END LOOP;
 END $$;

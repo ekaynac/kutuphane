@@ -1173,8 +1173,10 @@ kutuphane erase verify
   version without the file first.
 - `verify` walks the chain of erasure records: each record must link to the one before, give its hash and carry a valid
   signature of the installation key (`KUTUPHANE_SIGNING_KEY`, the key of the packages). It prints `ok` or the first
-  `first_bad_seq`, and exits 1 when the chain is broken. Without the key it checks links and hashes only and says so.
-  The database refuses to change or delete a record; the owner can still switch that off, and `verify` finds it.
+  `first_bad_seq`, and exits 1 when the chain is broken. Without the key, `verify` stops with an error. If the key is
+  lost, `verify --links-only` checks links and hashes only and says that the signatures were not checked.
+  The database refuses to change, delete or truncate a record; the owner can still switch that off, and `verify`
+  finds it.
 
 The erasure does not reach backups, packages that were sent out earlier, model providers or LLMDAP.
 
