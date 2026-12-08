@@ -78,7 +78,8 @@ def record(conn, actor: Actor, args: dict) -> tuple[dict, bool]:
             return {"ref": ref, "task_ref": task_ref, "result": result, "origin": again[1]}, True
         notes._check_limit(conn, actor)
         if target[0] == "note":
-            found = conn.execute("SELECT seq FROM note WHERE book = %s AND id = %s", (book, target[2])).fetchone()
+            found = conn.execute("SELECT seq FROM note WHERE book = %s AND id = %s AND erasure IS NULL",
+                                  (book, target[2])).fetchone()  # D89: no outcome of a redacted note
             if found is None:
                 raise NotFound(f"no such note: {ref}")
             item = (found[0], None, None, None, None)

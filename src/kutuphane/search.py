@@ -62,7 +62,7 @@ class Hit:
 # blocks (D71). The scope filters (G14) only narrow it further.
 _ALLOWED = """
   JOIN book b ON b.slug = c.book AND b.current_content = c.content_id AND b.current_profile = c.profile_id
- WHERE ('book:' || c.book) = ANY(%(read)s) AND (NOT c.instruction OR ('book:' || c.book) = ANY(%(activate)s))
+ WHERE ('book:' || c.book) = ANY(%(read)s) AND c.erasure IS NULL AND (NOT c.instruction OR ('book:' || c.book) = ANY(%(activate)s))
    AND NOT (%(agent)s AND c.instruction AND skill_blocked(c.book, c.content_id, c.path))
    AND (%(prefix)s::text IS NULL OR starts_with(c.path, %(prefix)s))
    AND (%(files)s::text[] IS NULL OR (c.book || '/' || c.content_id || '/' || c.path) = ANY(%(files)s::text[]))"""
@@ -343,7 +343,8 @@ def search(conn, actor: Actor, query: str, k: int = DEFAULT_K, attempts: int = 2
 
 def open_citation(conn, actor: Actor, citation: Citation) -> Hit:
     """The stored passage of exactly that version and profile; rights are checked as of now."""
-    row = conn.execute("SELECT page, start_char, end_char, text, instruction, line FROM chunk WHERE book = %s AND "
+    row = conn.execute("SELECT page, start_char, end_char, text, instruction, line, "
+                       "(SELECT e.id FROM erasure e WHERE e.seq = chunk.erasure) FROM chunk WHERE book = %s AND "
                        "content_id = %s AND profile_id = %s AND path = %s AND ordinal = %s",
                        (citation.book, citation.content_id, citation.profile_id, citation.path,
                         citation.ordinal)).fetchone()
@@ -352,6 +353,8 @@ def open_citation(conn, actor: Actor, citation: Citation) -> Hit:
     def fetch():
         if row is None:
             raise NotFound(citation.handle)
+        if row[6] is not None:
+            raise gate.Erased(row[6])
         return Hit(citation, row[0], row[1], row[2], row[3], 0.0, row[5], bool(row[4]))
     return gate.guard(conn, actor, f"book:{citation.book}", modes, fetch, action="cite",
                       content_id=citation.content_id, path=citation.path, profile_id=citation.profile_id,

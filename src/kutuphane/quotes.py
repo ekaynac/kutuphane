@@ -117,7 +117,7 @@ SELECT DISTINCT r.sha256, c.book, c.content_id, c.profile_id, c.path, c.ordinal,
   FROM record_value r
   JOIN book b ON b.slug = r.book AND b.current_content = r.content_id AND b.current_profile = r.profile_id
   JOIN chunk c USING (book, content_id, profile_id, path, ordinal)
- WHERE r.sha256 = ANY(%(shas)s) AND r.book = ANY(%(books)s) AND NOT c.instruction
+ WHERE r.sha256 = ANY(%(shas)s) AND r.book = ANY(%(books)s) AND NOT c.instruction AND c.erasure IS NULL
    AND (%(prefix)s::text IS NULL OR starts_with(r.path, %(prefix)s))
  ORDER BY c.book, c.path, c.ordinal
 """

@@ -23,6 +23,8 @@ class IntegrityRefused(PermissionError):
 
 
 def check_integrity(conn, seq: int, note_id: str) -> None:
+    if gone := canonical.erased(conn, seq):  # D89: a redacted note takes no act and has no parts to compare
+        raise IntegrityRefused(f"erased ({gone}): {note_id} was erased and takes no act")
     if canonical.canonical_of(conn, seq)[0] != note_id:
         raise IntegrityRefused(f"note-integrity: the stored parts of {note_id} do not give its id")
 

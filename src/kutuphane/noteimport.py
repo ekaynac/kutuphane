@@ -31,7 +31,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from . import gate, notes, origin as origins, secretscan
+from . import erasure, gate, notes, origin as origins, secretscan
 from .gate import Actor
 
 FIELDS = ("id", "kind", "text", "standing", "role", "window", "scope", "commit", "origin", "created_at",
@@ -335,6 +335,9 @@ def run(conn, actor: Actor, book: str, lines, embedder=None) -> dict:
     _drafts(book, ordered, known)
     needs = _needs(records)
     notes._decide(conn, actor, needs, "import")                                  # before any repository read
+    if gone := erasure.of_notes(conn, [r.draft.id for r in ordered]):             # D89: erased text is not taken in again
+        _refuse([f"line {r.line}: erased ({gone[r.draft.id]}): its text is not accepted"
+                 for r in sorted(ordered, key=lambda r: r.line) if r.draft.id in gone])
     new = [r for r in ordered if r.id not in known]
     excerpts = {}
     for r in new:

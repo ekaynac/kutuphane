@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 
 from psycopg.types.json import Jsonb
 
-from . import authz, catalog
+from . import authz, catalog, erasure
 from .agentfiles import is_instruction  # the K3 rule; the gate owns its use
 
 
@@ -25,6 +25,19 @@ class Denied(PermissionError):
 
 class NotFound(LookupError):
     pass
+
+
+ERASED = "not found: erased"
+
+
+class Erased(NotFound):
+    """A read of something that an erasure removed (D89). The text keeps the `not found` prefix and names the
+    erasure. A `fetch` raises it, so only a caller that may read gets it; any other caller gets the refusal that
+    he got before."""
+
+    def __init__(self, erasure_id: str):
+        super().__init__(f"{ERASED} ({erasure_id})")
+        self.erasure = erasure_id
 
 
 CHANNELS = ("cli", "http", "mcp")
@@ -110,7 +123,7 @@ def guard(conn, actor: Actor, obj: str, modes: list[str], fetch, *, action: str,
         log(mode, d, final.policy_id, f"revoked before delivery: {d.reason}")
         raise Denied(f"{mode} on {obj}: revoked before delivery") from None
     except (Denied, NotFound) as exc:  # refused by the fetch itself, after a first decision that allowed it
-        reason = f"not found: {exc}" if isinstance(exc, NotFound) else str(exc)
+        reason = str(exc) if isinstance(exc, Erased) else f"not found: {exc}" if isinstance(exc, NotFound) else str(exc)
         for mode, d in first.decisions.items():
             log(mode, replace(d, allowed=False), first.policy_id, reason)
         raise
@@ -154,7 +167,10 @@ def deliver_file(conn, actor: Actor, book: str, content_id: str, path: str) -> b
     def fetch():
         if entry is None:
             raise NotFound(f"{book}@{content_id}:{path}")
-        return catalog.read_file(conn, book, content_id, path)
+        data = catalog.read_file(conn, book, content_id, path)
+        if data is None and (gone := erasure.of_digests(conn, [entry["sha256"]])):
+            raise Erased(gone[entry["sha256"]])
+        return data
     return guard(conn, actor, f"book:{book}", modes, fetch, action="read", content_id=content_id, path=path,
                  blocks_of=(lambda _data: whole) if whole else None)
 

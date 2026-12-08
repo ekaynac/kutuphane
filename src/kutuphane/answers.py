@@ -278,8 +278,8 @@ def ask(conn, bridge: llmdap.Bridge, actor: Actor, question: str, *, model: str,
 
 def _chunk(conn, ref):
     return conn.execute(
-        "SELECT text, instruction, line FROM chunk WHERE book = %s AND content_id = %s AND profile_id = %s "
-        "AND path = %s AND ordinal = %s",
+        "SELECT text, instruction, line, erasure IS NOT NULL FROM chunk WHERE book = %s AND content_id = %s "
+        "AND profile_id = %s AND path = %s AND ordinal = %s",
         (ref["book"], ref["content_id"], ref["profile_id"], ref["path"], ref["ordinal"])
     ).fetchone()
 
@@ -312,12 +312,25 @@ def visible(actor: Actor, asker: str, asked_for: str | None) -> bool:
     return same_context or owner
 
 
+def _erasure_of(conn, own: int | None, sources: list[dict]) -> dict | None:
+    """{erasure, at} of the erasure that took this answer away (D89): its own mark, else the first erased passage among
+    its sources (the body was made from them). None: nothing of it was erased."""
+    cols = [list(c) for c in zip(*[(s["book"], s["content_id"], s["profile_id"], s["path"], s["ordinal"])
+                                   for s in sources])] or [[], [], [], [], []]
+    found = conn.execute(
+        "SELECT e.id, e.at FROM erasure e WHERE e.seq = %s OR e.seq IN (SELECT c.erasure FROM chunk c "
+        "JOIN unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::int[]) AS k(b, ci, pi, p, o) "
+        "ON (c.book, c.content_id, c.profile_id, c.path, c.ordinal) = (k.b, k.ci, k.pi, k.p, k.o) "
+        "WHERE c.erasure IS NOT NULL) ORDER BY e.seq LIMIT 1", (own, *cols)).fetchone()
+    return {"erasure": found[0], "at": found[1].isoformat()} if found else None
+
+
 def reopen(conn, actor: Actor, answer_id: str) -> dict:
     row = conn.execute("SELECT question, status, body, citations, sources, source_books, principal, on_behalf_of, "
-                       "retrieval FROM answer WHERE id = %s", (answer_id,)).fetchone()
+                       "retrieval, erasure FROM answer WHERE id = %s", (answer_id,)).fetchone()
     if row is None:
         raise NotFound(answer_id)
-    question, status, body, cited, sources, _books, asker, asked_for, stage = row
+    question, status, body, cited, sources, _books, asker, asked_for, stage, own = row
     if not visible(actor, asker, asked_for):
         raise Denied(f"answer {answer_id} belongs to another principal")  # sharing answers is not in M1
     texts = {ref["n"]: _chunk(conn, ref) for ref in cited}
@@ -328,13 +341,17 @@ def reopen(conn, actor: Actor, answer_id: str) -> dict:
                     action="reopen", items={f"book:{r['book']}": [_handle(c) for c in cited if c["book"] == r["book"]]
                                             for r in sources}, skills=_skills(actor, marked))
     rights = kstd.Rights(conn)
+    erased = _erasure_of(conn, own, sources)  # D89: nothing made from erased text comes back
 
     def evidence(r: dict) -> dict:
         chunk = texts[r["n"]]
-        text, line = (chunk[0], chunk[2]) if chunk else (None, None)
-        record = _record(conn, _citation(r), line, text) if chunk else None
+        gone = bool(chunk and chunk[3])
+        line = chunk[2] if chunk else None
+        text = None if gone or not chunk else chunk[0]
+        record = _record(conn, _citation(r), line, text) if text is not None else None
         return {"n": r["n"], "citation": _handle(r), "line": line, "record": record, "text": text,
-                "item": rights.info(r["book"], r["content_id"], r["path"]),
+                **({"erased": True} if gone else {}), "item": rights.info(r["book"], r["content_id"], r["path"]),
                 "quoted_records": r.get("quoted_records", [])}  # none before G23
-    return {"id": answer_id, "question": question, "status": status, "body": body,
-            "evidence": [evidence(r) for r in cited], "retrieval": stage}  # None for answers stored before #136
+    return {"id": answer_id, "question": question, "status": status, "body": None if erased else body,
+            "evidence": [evidence(r) for r in cited], "retrieval": stage,  # None for answers stored before #136
+            **({"erased": erased} if erased else {})}

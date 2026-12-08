@@ -111,7 +111,7 @@ _PENDING = """
 SELECT n.seq FROM note n
   LEFT JOIN LATERAL (SELECT value FROM standing_event e WHERE e.note_seq = n.seq AND e.seq <= %(w)s
                       ORDER BY e.seq DESC LIMIT 1) e ON true
- WHERE n.book = ANY(%(books)s) AND n.seq <= %(w)s AND coalesce(e.value, 'pending') = 'pending'
+ WHERE n.book = ANY(%(books)s) AND n.seq <= %(w)s AND coalesce(e.value, 'pending') = 'pending' AND n.erasure IS NULL
 """
 
 _ROWS = """
@@ -220,7 +220,8 @@ def _passage_texts(conn, keys) -> dict:
     return {tuple(r[:5]): r[5] for r in conn.execute(
         "SELECT c.book, c.content_id, c.profile_id, c.path, c.ordinal, c.text FROM chunk c "
         "JOIN unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::int[]) AS k(b, ci, pi, p, o) "
-        "ON c.book = k.b AND c.content_id = k.ci AND c.profile_id = k.pi AND c.path = k.p AND c.ordinal = k.o",
+        "ON c.book = k.b AND c.content_id = k.ci AND c.profile_id = k.pi AND c.path = k.p AND c.ordinal = k.o "
+        "AND c.erasure IS NULL",
         [list(col) for col in zip(*keys)]).fetchall()}
 
 
@@ -299,7 +300,8 @@ def _items(conn, seqs: list[int], rows: dict, w: int, readable: set, tier: dict)
                 "entered_by": entered_by, "confirmed_by": confirmed_by, "outcomes": counted.get(s, {}),
                 "citations": cites.get(s, []), "links": links.get(s, []),
                 "hidden_parts": _hidden_parts(cites.get(s, []), links.get(s, [])),
-                "integrity": None if canonical.canonical_of(conn, s)[0] == note_id else "note-integrity"}
+                "integrity": None if canonical.erased(conn, s) or canonical.canonical_of(conn, s)[0] == note_id
+                else "note-integrity"}
         out[s] = item
     return out
 
@@ -388,7 +390,7 @@ def note(conn, principal: str, ref: str, *, w: int | None = None, channel: str =
     for handle in dict.fromkeys(handles):
         c = notes.parse_passage(handle)
         text = conn.execute("SELECT text FROM chunk WHERE book = %s AND content_id = %s AND profile_id = %s "
-                            "AND path = %s AND ordinal = %s",
+                            "AND path = %s AND ordinal = %s AND erasure IS NULL",
                             (c.book, c.content_id, c.profile_id, c.path, c.ordinal)).fetchone()
         passages.append({"ref": handle, "text": text[0] if text else None})
     recurrence, again = _cluster_counts(conn, members, w)

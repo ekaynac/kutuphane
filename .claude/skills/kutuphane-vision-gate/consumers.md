@@ -33,6 +33,11 @@ section with one line for each consumer below, and each "unchanged" line has a g
   tests use a fake Kütüphane, so they stay green.
 - **Check:** grep Kütüphane's `src/` for each changed string or key, and compare it with the lines above.
 - **Announce:** an issue in `ekaynac/nobetci-mcp` that names the PR.
+- **Since D89 S2 (legal erasure):** all additive. A redacted note comes as `standing: retired`, `text: null`,
+  `withheld: "erased"` and a new key `erased: "er_…"`. `propose_note`, `link_notes` and `record_outcome` on an erased
+  target, and `open_citation`, return `not found: erased (er_…)`: the prefix `not found` is the same, so the
+  classification by prefix does not change. The check for the next change: grep `memory.py` for `erased` and
+  `withheld`.
 
 ### 2. Coding-harness sessions (omp, Claude Code, Codex)
 
@@ -48,6 +53,8 @@ section with one line for each consumer below, and each "unchanged" line has a g
 - **Check:** grep `.claude/skills/kutuphane-memory/SKILL.md` for each changed name. Run the minter once:
   `systemctl --user start omp-kutuphane-tokens`.
 - **Announce:** change the skill **in the same PR**, and change the README recipe in `ekaynac/nobetci-mcp`.
+- **Since D89 S2 (legal erasure):** the skill has the row `erased` in the table of fields and the line for
+  `not found: erased (er_…)`. S4 will add the erased notes to `left`.
 
 ### 3. InfraMedic (#144)
 
@@ -72,6 +79,11 @@ section with one line for each consumer below, and each "unchanged" line has a g
     `approve-import`); `acceptance.kind` is `curator_passkey`; the status words (`approved`, `refused`, `findings`) are
     unchanged. A signed package may stay `findings` for longer: until the timer applies the act (within a minute).
 - **How it breaks:** its P1 and P2 code is built against the old contract.
+- **Since D89 S2 (legal erasure):** `GET /v1/books/{book}/files` entries have `erased: true` (only for an erased file,
+  with `passages: 0`); `GET /v1/files/…` and `GET /v1/citation` answer `404` with `not found: erased (er_…)` to a caller
+  who may read the book; `package_status.reasons` has `file <path>: erased (er_…): its bytes are not accepted` and the
+  status words (`approved`, `refused`, `findings`) are the same. InfraMedic must delete the file in its own source and
+  must not send the same digest again: it would be `rejected`. Comment on #144 with the PR.
 - **Check:** compare the change with the routes and fields above.
 - **Announce:** a comment on #144 that gives the change, the PR and the migration step.
 

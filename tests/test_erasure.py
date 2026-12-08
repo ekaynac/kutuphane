@@ -90,7 +90,8 @@ def _scripts():
     return sorted((f for f in files("kutuphane.migrations").iterdir() if f.name.endswith(".sql")), key=lambda f: f.name)
 
 
-def test_055_applies_on_a_database_at_054_with_data(conn, okf_dir):
+def test_055_applies_on_a_database_at_054_with_data(conn, okf_dir, monkeypatch):
+    monkeypatch.setattr(erasure, "of_digests", lambda *a: {})  # publishes into a schema before 055: no erasure table yet
     conn.execute("DROP SCHEMA public CASCADE")
     conn.execute("CREATE SCHEMA public")
     conn.execute("CREATE TABLE schema_migration (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
@@ -484,7 +485,8 @@ FEEDBACK_TABLE = """CREATE TABLE runbook_feedback (id bigserial PRIMARY KEY, cor
     FOREIGN KEY (book, content_id) REFERENCES content_version(book, id))"""  # as 008, the columns that matter here
 
 
-def test_kept_runbook_feedback_gets_the_mark_and_is_counted(conn, okf_dir):  # 047 drops the empty table only
+def test_kept_runbook_feedback_gets_the_mark_and_is_counted(conn, okf_dir, monkeypatch):  # 047 drops the empty table only
+    monkeypatch.setattr(erasure, "of_digests", lambda *a: {})  # publishes into a schema before 055: no erasure table yet
     conn.execute("DROP SCHEMA public CASCADE")
     conn.execute("CREATE SCHEMA public")
     conn.execute("CREATE TABLE schema_migration (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")

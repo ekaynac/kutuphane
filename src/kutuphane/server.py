@@ -163,6 +163,8 @@ def op_citation(dsn, actor: Actor, handle: str, model_reader: bool = False, cont
         cite = parse_citation(handle)
         try:
             hit = search.open_citation(conn, actor, cite)
+        except gate.Erased:  # a reader of the book is told; guard raised it only after the right was decided
+            raise
         except gate.NotFound:  # one text for every missing passage: it says nothing about why (#232)
             raise PassageNotFound from None
         c = hit.citation
@@ -308,6 +310,7 @@ ERRORS = [  # order matters: subclasses first
     (identity.AuthenticationError, 401, "unauthenticated"),
     (search.SearchChanged, 409, "authorization changed during the request; retry"),
     (gate.Denied, 403, "forbidden"),
+    (gate.Erased, 404, None),  # `not found: erased (er_…)`: its own text, only for a caller who may read
     (PassageNotFound, 404, PASSAGE_NOT_FOUND),
     (gate.NotFound, 404, "not found"),
     (AnswersUnavailable, 503, NO_ANSWERS),
