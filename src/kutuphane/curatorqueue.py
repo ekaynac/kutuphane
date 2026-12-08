@@ -289,9 +289,11 @@ def _items(conn, seqs: list[int], rows: dict, w: int, readable: set, tier: dict)
             applies_to = rows[s]
         value, event = standing[s]
         shown_origin, entered_by, confirmed_by = shown.get(s, (None, None, None))
+        gone = canonical.erased(conn, s)  # D89: a redacted note shows no text and the erasure
         item = {"ref": f"{book}@{note_id}", "book": book, "kind": kind, "role": notes.KIND_ROLE[kind],
                 "standing": value, "was": event, "pending": value == "pending",
-                "why": tier[s][1] if s in tier else None, "text": text, "class_key": class_key,
+                "why": tier[s][1] if s in tier else None, "text": None if gone else text,
+                **({"withheld": notesquery.ERASED, "erased": gone} if gone else {}), "class_key": class_key,
                 "scope": {"repo": repo, "branch": branch, "paths": list(paths)} if repo else None,
                 "applies_to": applies_to,
                 "commit": commit,

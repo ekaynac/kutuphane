@@ -76,3 +76,11 @@ def test_verify_acts_counts_the_signed_act_of_an_erased_note_as_erased_not_as_a_
     # a redacted note with a changed id is not a free pass: an ordinary note whose parts changed is still a problem
     env.execute("UPDATE note SET body = 'tampered' WHERE id = %s", (other.split("@")[1],))
     assert [p["problem"] for p in passkey.verify_acts(env, CFG)["problems"]] == ["contents"]
+
+
+def test_a_curator_who_opens_a_redacted_note_by_its_ref_sees_no_text(env, client, key):
+    ref = note(env, "personal data in a note a curator opens")
+    er = redact(env, key, ref)
+    item = curatorqueue.note(env, U, ref)["item"]
+    assert item["text"] is None and item["withheld"] == "erased" and item["erased"] == er
+    assert item["standing"] == "retired" and item["integrity"] is None
