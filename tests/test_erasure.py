@@ -519,3 +519,23 @@ def test_verify_reads_one_snapshot(conn, key, monkeypatch):
     monkeypatch.setattr(erasure, "record_hash", lambda *a: levels.append(
         conn.execute("SHOW transaction_isolation").fetchone()[0]) or real(*a))
     assert erasure.verify(conn, key.public_key())["ok"] and set(levels) == {"repeatable read"}
+
+
+def test_the_app_role_cannot_set_the_mark_even_on_a_cleared_row(db, key):
+    seq = chain(db, key, 1)[0]
+    db.execute("INSERT INTO package_import (status, package) VALUES ('rejected', %s)", (FULL,))
+    # the app role may update this table (the deploy grants give it UPDATE), so only the trigger stands in the way
+    refused(db, "UPDATE package_import SET erasure = %s, package = %s", (seq, CLEAN), role=APP,
+            error=psycopg.errors.RaiseException, match="only the owner")
+    run(db, "UPDATE package_import SET erasure = %s, package = %s", (seq, CLEAN))  # the owner may
+
+
+def test_plan_reads_one_snapshot(two_books, monkeypatch):
+    for slug in ("alfa", "beta"):
+        authz.grant(two_books, f"book:{slug}", "curate", CURATOR)
+    levels = []
+    real = erasure._count
+    monkeypatch.setattr(erasure, "_count", lambda c, *a: levels.append(
+        c.execute("SHOW transaction_isolation").fetchone()[0]) or real(c, *a))
+    erasure.plan(two_books, by=CURATOR, digests=[digest_of(two_books, "alfa", "index.md")])
+    assert levels and set(levels) == {"repeatable read"}

@@ -151,9 +151,16 @@ def _count(conn, sql: str, args: dict) -> int:
     return conn.execute(sql, args).fetchone()[0]
 
 
-def plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers=()) -> dict:
-    """The plan of an erasure: read only, no content, with its `plan_digest`. ValueError: a bad scope.
-    PermissionError: `by` lacks curate on a touched book (the book is not named)."""
+def plan(conn, **scope) -> dict:
+    """The plan of an erasure: read only, no content, with its `plan_digest`; one snapshot of the database.
+    Scope: by, digests, files, versions, notes, answers. ValueError: a bad scope. PermissionError: `by` lacks curate
+    on a touched book (the book is not named)."""
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        return _plan(conn, **scope)
+
+
+def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers=()) -> dict:
     _check_by(by)
     if not (digests or files or versions or notes or answers):
         raise ValueError("name what to erase: --digest, --file, --version, --note or --answer")

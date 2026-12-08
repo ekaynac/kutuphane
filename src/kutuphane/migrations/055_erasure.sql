@@ -85,8 +85,8 @@ BEGIN
 END $$;
 
 -- A row whose content an erasure replaced carries its erasure in `erasure`. A marked row is never changed or deleted,
--- and the mark is set only by an UPDATE that clears the content of the row (never on insert, never on a row that
--- keeps its content). A safety net, not the trust boundary: the owner can disable it, and the chain shows that.
+-- and the mark is set only by the owner role, in an UPDATE that clears the content of the row (never on insert, never
+-- on a row that keeps its content). A safety net, not the trust boundary: the owner can disable it, and the chain shows that.
 CREATE FUNCTION erasure_mark_guard() RETURNS trigger LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
@@ -100,6 +100,9 @@ BEGIN
     END IF;
     IF TG_OP = 'DELETE' THEN
         RETURN OLD;
+    END IF;
+    IF NOT pg_has_role(current_user, (SELECT relowner FROM pg_class WHERE oid = TG_RELID), 'USAGE') THEN
+        RAISE EXCEPTION 'only the owner role marks a % row as erased (D89)', TG_TABLE_NAME;
     END IF;
     IF TG_TABLE_NAME = 'chunk' THEN
         cleared := NEW.text = '' AND NEW.tsv = ''::tsvector;
