@@ -291,3 +291,21 @@ def test_a_package_that_fails_elsewhere_but_holds_erased_bytes_is_not_kept(env, 
     out = packages.receive(env, package)
     assert out["status"] == "rejected" and out["reasons"] == ["signed by an unknown key"] and info
     assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (out["id"],)).fetchone()[0]) == b""
+
+
+def test_a_retry_of_an_outcome_written_before_the_erasure_is_not_found(env, key):
+    ref = propose(env, mcp(), text="personal data")["ref"]
+    args = {"ref": ref, "task_ref": "task-1", "result": "passed", "idempotency_key": "outcome-key-2"}
+    assert outcomes.record(env, mcp(), args)[1] is False
+    seq, _ = record(env, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
+    env.execute("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
+                "options = NULL, choice = NULL WHERE id = %s", (seq, ref.split("@")[1]))
+    with pytest.raises(gate.NotFound, match="no such note"):
+        outcomes.record(env, mcp(), args)
+
+
+def test_an_unreadable_package_is_not_kept_once_a_digest_is_erased(env, key):
+    erase_file(env, key, RUNBOOK)
+    out = packages.receive(env, b"not a tar at all")
+    assert out["status"] == "rejected"
+    assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (out["id"],)).fetchone()[0]) == b""

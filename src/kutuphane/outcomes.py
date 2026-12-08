@@ -72,6 +72,9 @@ def record(conn, actor: Actor, args: dict) -> tuple[dict, bool]:
 
     def work():
         notes._lock(conn)
+        if target[0] == "note" and conn.execute("SELECT 1 FROM note WHERE book = %s AND id = %s AND erasure IS NOT NULL",
+                                                (book, target[2])).fetchone():
+            raise NotFound(f"no such note: {ref}")  # D89: also for a retry of an outcome written before the erasure
         again = _prior(conn, actor, key)
         if again:
             _same_request(again, digest)

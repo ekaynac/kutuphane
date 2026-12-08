@@ -250,11 +250,12 @@ def _manifest(body: bytes) -> dict:
 
 def _holds_erased(conn, data: bytes) -> bool:
     """D89: the package has a content member whose bytes an erasure removed (whatever else made it fail): its bytes
-    are not kept. A package that cannot be read as a tar holds none."""
+    are not kept. A package that cannot be read as a tar cannot be checked: once any digest is erased, it is not kept
+    either (fail closed)."""
     try:
         members = _members(data)
     except PackageError:
-        return False
+        return conn.execute("SELECT EXISTS (SELECT 1 FROM erasure_item WHERE kind = 'digest')").fetchone()[0]
     return bool(erasure.of_digests(conn, [ids.sha256_hex(d) for n, d in members.items() if n.startswith(CONTENT)]))
 
 
