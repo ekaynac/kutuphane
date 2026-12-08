@@ -1206,7 +1206,7 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   answer that used the passages (the question of the asker stays), a received package (it keeps `MANIFEST.json` and
   `MANIFEST.sig`, and a package that waited for approval is rejected), the skill front matter and scan findings of an
   erased `SKILL.md`, and the free note of kept runbook feedback. A received package that failed verification has no
-  manifest: `run` reads its tar and clears it when an erased file is in it anywhere (a member of any name, data after the end of the archive, a tar inside a member), when it holds data that the tar reader does not read, or when it cannot be read as a tar. Every touched row gets the
+  manifest: `run` reads its tar and clears it when an erased file is in it anywhere (a member of any name, data after the end of the archive, a tar inside a member), when it holds data that the tar reader does not read, or when it cannot be read as a tar. A very short erased file can match by chance: such a package is cleared too. Every touched row gets the
   `erasure` mark.
 - **What stays:** the ids, the content hashes (digest, `nt_…` ids, answer and package hashes), the file names and
   paths in manifests and in the access log, the rights, origin and acceptance records, and the question of a stored
@@ -1215,7 +1215,8 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   and package. `--append-to FILE` also writes to a JSONL file (created `0600`, flushed to disk) every record of the
   chain that the file does not hold yet, in chain order, under the erasure lock. Keep that file apart from the
   backups: a restore from an old backup needs it to apply the erasure again (a later version). If the file could not
-  be written, `run` says so (exit 1); run the same command again to write it. A file that others can read is refused.
+  be written, `run` says so (exit 1); run the same command again to write it. A file that others can read, or that is not the start of the chain (a gap, a duplicate, a foreign id, another
+  order), is refused and not changed. The file and its folder are flushed to disk on every call.
 - **Output and exit codes:** `erasure: er_…`, `status`, `counts`, `vacuum: ok`, and the external copy.
   Never content. Exit 3: `--by` lacks `curate`. Exit 2: a refusal. Exit 1: the vacuum or the external copy failed
   (the erasure itself is committed).

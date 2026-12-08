@@ -520,7 +520,8 @@ def _unread_imports(conn, digests: list[str]) -> list[int]:
 def _holds(package: bytes, digests: set[str], erased: list[bytes]) -> bool:
     """The package may keep an erased file: a regular member (any name) is one, the bytes of one lie anywhere in it (a
     tar inside a member, data after the end of the archive), or it cannot be read as a tar, or it holds data that the
-    tar reader does not interpret. A file of less than 8 bytes is found by its member digest only."""
+    tar reader does not interpret. A short file matches by chance: such a package is cleared too (closed, not open).
+    An empty file has nothing to keep."""
     try:
         with tarfile.open(fileobj=io.BytesIO(package), mode="r:") as tar:
             if any(m.isreg() and ids.sha256_hex(tar.extractfile(m).read()) in digests for m in tar):
@@ -529,7 +530,7 @@ def _holds(package: bytes, digests: set[str], erased: list[bytes]) -> bool:
                 return True
     except tarfile.TarError:
         return True
-    return any(len(data) >= 8 and data in package for data in erased)
+    return any(data and data in package for data in erased)
 
 
 def _manifest_only(package: bytes) -> bytes:
@@ -594,62 +595,71 @@ def record_line(conn, record_id: str) -> dict:
             "hash": bytes(digest).hex(), "signer": signer, "signature": bytes(signature).hex()}
 
 
-def _lines(path: Path, torn: int | None = None) -> list[dict]:
-    """The records of an external copy. `torn`: an open file descriptor; a last line without its newline that is not a
-    whole record (a write that did not finish) is cut off there. Without it, such a line is an error."""
+def _read_copy(path: Path) -> tuple[list[dict], int | None, bool]:
+    """(records, cut, newline) of an external copy. `cut`: the length to cut the file to when its last line is not a
+    whole record (a write that did not finish), else None. `newline`: the last record is whole but lacks its newline."""
     raw = path.read_bytes()
-    if torn is not None and raw and not raw.endswith(b"\n"):
+    cut, newline = None, False
+    if raw and not raw.endswith(b"\n"):
         head, _, last = raw.rpartition(b"\n")
         try:
             json.loads(last)
-            os.write(torn, b"\n")  # a whole record that only lacks its newline
+            newline = True
         except ValueError:
-            os.ftruncate(torn, len(head) + 1 if head else 0)
-            raw = head + b"\n" if head else b""
+            cut = len(head) + 1 if head else 0
+            raw = raw[:cut]
     try:
-        return [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+        return [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()], cut, newline
     except ValueError:
         raise ValueError(f"{path} is not a file of erasure records (one JSON record per line)") from None
 
 
 def sync_external(conn, path) -> int:
     """Bring the external JSONL (created 0600) up to the chain: write, in chain order, every record that the file does
-    not hold yet, with one fsync (and one of the folder for a new file). Under the erasure lock, which is taken before
-    the file is looked at, so two runs cannot write their records in the wrong order or twice, and a record that an
-    earlier attempt missed is written now. A last line that an earlier write did not finish is cut off first.
-    Returns the number of records written."""
+    not hold yet. Under the erasure lock, which is taken before the file is looked at, so two runs cannot write their
+    records in the wrong order or twice, and a record that an earlier attempt missed is written now. The file must
+    already be the start of the chain, once each and in order; else it is refused and not changed. A last line that an
+    earlier write did not finish is cut off first. The file and its folder are flushed to disk on every call, so a
+    success is reported only after that. Returns the number of records written."""
     path = Path(path)
     with conn.transaction():
         lock(conn)
         new = not path.exists()
         if not new and path.stat().st_mode & 0o077:
             raise ValueError(f"{path} must be private (chmod 600)")
-        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        chain = [rid for (rid,) in conn.execute("SELECT id FROM erasure ORDER BY seq")]
+        records, cut, newline = ([], None, False) if new else _read_copy(path)
+        listed = [r.get("id") for r in records]
+        if listed != chain[:len(listed)]:
+            raise ValueError(f"{path} is not the start of the chain of erasure records, once each and in order; it was "
+                             "not changed")
+        todo = chain[len(listed):]
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            have = set() if new else {r.get("id") for r in _lines(path, torn=fd)}
-            todo = [rid for (rid,) in conn.execute("SELECT id FROM erasure ORDER BY seq") if rid not in have]
-            if not todo:
-                return 0
-            data = b"".join(json.dumps(record_line(conn, rid), sort_keys=True, separators=(",", ":")).encode() + b"\n"
-                            for rid in todo)
+            if cut is not None:
+                os.ftruncate(fd, cut)
+            data = (b"\n" if newline else b"") + b"".join(
+                json.dumps(record_line(conn, rid), sort_keys=True, separators=(",", ":")).encode() + b"\n"
+                for rid in todo)
             view = memoryview(data)
             while view:  # a write can be short; the file is complete only when every byte is in it
                 view = view[os.write(fd, view):]
             os.fsync(fd)
         finally:
             os.close(fd)
-        if new:
-            folder = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(folder)
-            finally:
-                os.close(folder)
+        folder = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
     return len(todo)
 
 
 def external_ids(path) -> list[str]:
     """The ids of the records of an external copy, in file order."""
-    records = _lines(Path(path))
+    records, cut, _ = _read_copy(Path(path))
+    if cut is not None:
+        raise ValueError(f"{path} ends with a line that is not a whole record; run `erase run --append-to` again")
     if not records or not all(isinstance(r.get("id"), str) for r in records):
         raise ValueError(f"{path} holds no erasure record, or a line without an id")
     return [r["id"] for r in records]

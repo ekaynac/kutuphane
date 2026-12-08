@@ -655,6 +655,22 @@ def test_a_failed_package_that_hides_the_file_after_the_end_of_the_archive_or_in
     assert all(data not in v for v in now.values())
 
 
+def test_a_short_erased_file_hidden_in_a_larger_member_of_a_failed_package_is_cleared_too(run_env, key, tmp_path):
+    env = run_env
+    src = tmp_path / "kurz"
+    src.mkdir()
+    (src / "kurz.md").write_text("Zq9")  # 3 bytes
+    catalog.publish(env, book="kurz", title="kurz", files=read_source(licensed(src)), policy=LOCAL,
+                    profile=profiles.spec("chunked"))
+    authz.grant(env, "book:kurz", "curate", BY)
+    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
+    pids = [packages.receive(env, tar_of({**keep, "stuffed.bin": b"head" + b"Zq9" + b"tail"}))["id"],
+            packages.receive(env, tar_of({**keep, "stuffed.bin": b"nothing that matches"}))["id"]]
+    erase(env, key, files=[f"kurz/kurz.md@{content_id(env, 'kurz')}"])
+    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
+    assert [now[i] == b"" for i in pids] == [True, False]
+
+
 # --- the second run needs the right too, and every name of a file in a package -------------------------------------
 
 def test_the_same_plan_run_again_by_a_person_without_curate_is_refused(run_env, key):
@@ -750,3 +766,37 @@ def test_a_short_write_is_finished_and_a_failed_write_is_repaired_by_the_next_ru
     external.write_bytes(external.read_bytes().rstrip(b"\n"))  # a whole last record that lacks its newline
     erase(env, key, **scope_of(env, "index.md"))
     assert erasure.sync_external(env, external) == 1 and len(external.read_text().splitlines()) == 3
+
+
+def test_a_failed_sync_is_flushed_again_by_the_next_one_even_with_nothing_to_write(run_env, key, tmp_path, monkeypatch):
+    env = run_env
+    erase(env, key, **scope_of(env, RUNBOOK))
+    external = tmp_path / "e.jsonl"
+    real = os.fsync
+
+    def broken(fd):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(os, "fsync", broken)
+    with pytest.raises(OSError):
+        erasure.sync_external(env, external)  # the line is written, the flush failed
+    calls = []
+    monkeypatch.setattr(os, "fsync", lambda fd: (calls.append(fd), real(fd))[1])
+    assert erasure.sync_external(env, external) == 0 and len(calls) == 2  # the file and its folder, again
+    assert erasure.sync_external(env, external) == 0 and len(calls) == 4
+
+
+def test_a_copy_that_is_not_the_start_of_the_chain_is_refused_and_not_changed(run_env, key, tmp_path):
+    env = run_env
+    erase(env, key, **scope_of(env, RUNBOOK))
+    erase(env, key, **scope_of(env, POLICY_FILE))
+    first, second = [r[0] for r in env.execute("SELECT id FROM erasure ORDER BY seq")]
+    line = lambda rid: json.dumps(erasure.record_line(env, rid)) + "\n"  # noqa: E731
+    for name, text in (("a gap", line(second)), ("a duplicate", line(first) + line(first)),
+                       ("a foreign id", line(first) + json.dumps({"id": "er_" + "0" * 64}) + "\n"),
+                       ("another order", line(second) + line(first))):
+        external = tmp_path / f"{name.replace(' ', '-')}.jsonl"
+        external.write_text(text)
+        external.chmod(0o600)
+        with pytest.raises(ValueError, match="start of the chain"):
+            erasure.sync_external(env, external)
+        assert external.read_text() == text, name
