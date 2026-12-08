@@ -8,6 +8,9 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+- Design and research: decision D89 (#271) plans legal erasure (KVKK art. 7, GDPR art. 17): a person may order it with `kutuphane erase`, and it will replace the bytes of an item with a marker. SCOPE.md is v1.2: C5 has this one exception. The command is not in this version.
+- Consumers: no change for nöbetçi-mcp, harness sessions (kutuphane-memory) and InfraMedic: no MCP tool, HTTP route, result shape or error text changes.
+
 ## v1.0.2 (2026-11-27)
 
 A patch release for v1.0.1: images `ghcr.io/ekaynac/kutuphane:v1.0.2` and `ghcr.io/ekaynac/kutuphane-models:v1.0.2`. Install and upgrade as [install.md](install.md) shows; this release has no migration and no change to the compose files or `deploy/nginx.conf`.

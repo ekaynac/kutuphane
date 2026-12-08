@@ -23,7 +23,7 @@ These principles separate Kütüphane from "agent memory" products (D80).
 1. **The write path is the provenance.** No label from a model, a header or a manifest outranks the authenticated path.
 2. **Acceptance is recorded, never assumed.** Every item shows who accepted it and how that was proven: a curator's passkey, an operator's statement, a consumer's signed statement, a standing policy, or nobody. A book decides which kinds make an item usable; the default needs a person in Kütüphane. A rule becomes current only by a person.
 3. **Memory is data, never instruction.** Notes reach a model as tool results. Instructions need `activate` and a scan.
-4. **Nothing is rewritten; everything can be withdrawn.** Notes are immutable; supersession, retirement and rollback are events with a cause.
+4. **Nothing is rewritten; everything can be withdrawn.** Notes are immutable; supersession, retirement and rollback are events with a cause. The one exception is a legal erasure that a person orders: the bytes go; the record of the act and the hashes stay (D89).
 5. **An asset leaves with its rights.** Import and export carry origin, Standing, rights and derivation. A journal is not an exception.
 
 ## 2. What it is, and what it is not
