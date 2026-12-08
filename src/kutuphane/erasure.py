@@ -324,3 +324,10 @@ PASSAGE_ERASURE = ("coalesce((SELECT e.id FROM erasure e WHERE e.seq = {c}.erasu
                    " JOIN erasure_item i ON i.kind = 'digest' AND i.ref = m.value->>'sha256' "
                    " JOIN erasure e ON e.seq = i.erasure WHERE v.book = {c}.book AND v.id = {c}.content_id "
                    " AND m.value->>'path' = {c}.path LIMIT 1))")
+
+
+def lock(conn) -> None:
+    """The one transaction-level lock of erasure and re-entry (migration 056 takes it in its commit checks). Hold it from
+    the check to the write that the check guards: a decision that the record does not name something stays true until
+    the transaction ends."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('kutuphane-erasure', 0))")

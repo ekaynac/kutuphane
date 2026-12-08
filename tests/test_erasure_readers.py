@@ -543,3 +543,47 @@ def test_a_note_written_while_its_text_is_erased_fails_at_its_own_commit_and_a_l
     with pytest.raises(psycopg.errors.IntegrityConstraintViolation, match="not marked"):
         with conn2.transaction():
             record(conn2, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
+
+
+# --- the commit checks and receive are serialised by one lock -------------------------------------------------------
+
+def blocked_while_locked(conn2, work) -> bool:
+    """True when `work()` waits for the erasure lock that `conn2` holds, and finishes once it is released."""
+    import threading
+    import time
+    done = threading.Event()
+    errors = []
+
+    def run():
+        try:
+            work()
+        except Exception as exc:  # noqa: BLE001 (reported to the test)
+            errors.append(exc)
+        done.set()
+    conn2.execute("BEGIN")
+    erasure.lock(conn2)
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(0.7)
+    waited = not done.is_set()
+    conn2.execute("COMMIT")
+    thread.join(10)
+    assert done.is_set() and not errors, errors
+    return waited
+
+
+def test_the_commit_check_of_a_write_waits_for_the_erasure_lock(env, conn2, okf_dir):
+    files = read_source(licensed(okf_dir))
+    def publish():
+        catalog.publish(env, book="neu", title="neu", files=files, policy=LOCAL, profile=profiles.spec("chunked"))
+    assert blocked_while_locked(conn2, publish)  # the check at COMMIT queues behind the lock holder
+    assert env.execute("SELECT count(*) FROM book WHERE slug = 'neu'").fetchone()[0] == 1
+
+
+def test_receive_holds_the_erasure_lock_from_its_check_to_its_write(env, conn2, tmp_path):
+    info = signing.generate(tmp_path / "r.key")
+    private = signing.load_private(tmp_path / "r.key")
+    package = packages.export(env, "kitap", private)
+    assert info
+    assert blocked_while_locked(conn2, lambda: packages.receive(env, package))
+    assert env.execute("SELECT count(*) FROM package_import").fetchone()[0] == 1

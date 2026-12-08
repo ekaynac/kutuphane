@@ -354,6 +354,14 @@ def _submitter(actor: Actor | None) -> tuple:
 
 
 def receive(conn, data: bytes, submitter: Actor | None = None) -> dict:
+    """The receipt of `_receive`, with the erasure lock held from the check of the erased digests to the write (D89):
+    an erasure that commits meanwhile waits for this transaction, and its own check then sees the stored package."""
+    with conn.transaction():
+        erasure.lock(conn)
+        return _receive(conn, data, submitter)
+
+
+def _receive(conn, data: bytes, submitter: Actor | None = None) -> dict:
     """Quarantine + verify + scan + diff. Never touches the catalog. Every outcome is recorded. `submitter`: the
     verified caller of `submit` (HTTP or MCP, #139); None for the CLI."""
     who = _submitter(submitter)

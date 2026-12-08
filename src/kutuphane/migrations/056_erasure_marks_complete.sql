@@ -11,11 +11,15 @@ SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
     open_rows bigint;
 BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended('kutuphane-erasure', 0));  -- see the note below
     IF NEW.kind = 'digest' THEN
         SELECT count(*) INTO open_rows
           FROM content_version v CROSS JOIN LATERAL jsonb_array_elements(v.manifest) m
           JOIN chunk c ON c.book = v.book AND c.content_id = v.id AND c.path = m.value->>'path'
          WHERE m.value->>'sha256' = NEW.ref AND c.erasure IS DISTINCT FROM NEW.erasure;
+        SELECT open_rows + count(*) INTO open_rows FROM package_import p
+         WHERE p.manifest @> jsonb_build_object('files', jsonb_build_array(jsonb_build_object('sha256', NEW.ref)))
+           AND p.erasure IS DISTINCT FROM NEW.erasure;
     ELSIF NEW.kind = 'note' THEN
         SELECT count(*) INTO open_rows FROM note WHERE id = NEW.ref AND erasure IS DISTINCT FROM NEW.erasure;
     ELSIF NEW.kind = 'answer' THEN
@@ -43,10 +47,14 @@ SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
     again boolean;
 BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended('kutuphane-erasure', 0));  -- see the note below
     IF TG_TABLE_NAME = 'blob' THEN
         again := EXISTS (SELECT 1 FROM erasure_item WHERE kind = 'digest' AND ref = NEW.sha256);
     ELSIF TG_TABLE_NAME = 'note' THEN
         again := EXISTS (SELECT 1 FROM erasure_item WHERE kind = 'note' AND ref = NEW.id);
+    ELSIF TG_TABLE_NAME = 'package_import' THEN
+        again := NEW.manifest IS NOT NULL AND EXISTS (SELECT 1 FROM erasure_item i WHERE i.kind = 'digest'
+                   AND NEW.manifest @> jsonb_build_object('files', jsonb_build_array(jsonb_build_object('sha256', i.ref))));
     ELSE
         again := EXISTS (SELECT 1 FROM erasure_item i JOIN content_version v
                            ON v.book = NEW.book AND v.id = NEW.content_id
@@ -66,3 +74,9 @@ CREATE CONSTRAINT TRIGGER erasure_no_reentry AFTER INSERT ON chunk
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION erasure_no_reentry();
 CREATE CONSTRAINT TRIGGER erasure_no_reentry AFTER INSERT ON note
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION erasure_no_reentry();
+CREATE CONSTRAINT TRIGGER erasure_no_reentry AFTER INSERT ON package_import
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION erasure_no_reentry();
+
+-- Both checks run at COMMIT, so two transactions that commit at the same moment could each miss the uncommitted rows
+-- of the other. Every check therefore takes one transaction-level advisory lock first, and each statement after it sees
+-- what the transaction before it committed. `erase run` (S3) and `packages.receive` take the same lock.
