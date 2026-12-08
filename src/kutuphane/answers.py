@@ -19,7 +19,7 @@ from pathlib import PurePosixPath
 
 from psycopg.types.json import Jsonb
 
-from . import gate, kstd, llmdap, profiles, quotes, retrieval, search, source
+from . import erasure, gate, kstd, llmdap, profiles, quotes, retrieval, search, source
 from .gate import Actor, Denied, NotFound
 
 NOT_IN_LIBRARY = "KÜTÜPHANEDE_YOK"
@@ -278,8 +278,8 @@ def ask(conn, bridge: llmdap.Bridge, actor: Actor, question: str, *, model: str,
 
 def _chunk(conn, ref):
     return conn.execute(
-        "SELECT text, instruction, line, erasure IS NOT NULL FROM chunk WHERE book = %s AND content_id = %s "
-        "AND profile_id = %s AND path = %s AND ordinal = %s",
+        f"SELECT text, instruction, line, {erasure.PASSAGE_ERASURE.format(c='chunk')} IS NOT NULL FROM chunk "
+        "WHERE book = %s AND content_id = %s AND profile_id = %s AND path = %s AND ordinal = %s",
         (ref["book"], ref["content_id"], ref["profile_id"], ref["path"], ref["ordinal"])
     ).fetchone()
 
@@ -318,10 +318,11 @@ def _erasure_of(conn, own: int | None, sources: list[dict]) -> dict | None:
     cols = [list(c) for c in zip(*[(s["book"], s["content_id"], s["profile_id"], s["path"], s["ordinal"])
                                    for s in sources])] or [[], [], [], [], []]
     found = conn.execute(
-        "SELECT e.id, e.at FROM erasure e WHERE e.seq = %s OR e.seq IN (SELECT c.erasure FROM chunk c "
+        "SELECT e.id, e.at FROM erasure e WHERE e.seq = %s OR e.id IN ("
+        f"SELECT {erasure.PASSAGE_ERASURE.format(c='c')} FROM chunk c "
         "JOIN unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::int[]) AS k(b, ci, pi, p, o) "
-        "ON (c.book, c.content_id, c.profile_id, c.path, c.ordinal) = (k.b, k.ci, k.pi, k.p, k.o) "
-        "WHERE c.erasure IS NOT NULL) ORDER BY e.seq LIMIT 1", (own, *cols)).fetchone()
+        "ON (c.book, c.content_id, c.profile_id, c.path, c.ordinal) = (k.b, k.ci, k.pi, k.p, k.o)) "
+        "ORDER BY e.seq LIMIT 1", (own, *cols)).fetchone()
     return {"erasure": found[0], "at": found[1].isoformat()} if found else None
 
 

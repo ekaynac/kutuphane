@@ -768,18 +768,26 @@ def propose(conn, actor: Actor, args: dict, embedder: llmdap.Routed | None = Non
 
     def work():                                                                              # 9. transaction
         _lock(conn)
+        again = _prior(conn, actor, draft.key) if draft.key else None
         if gone:  # no write, no vector; a reader of the journal is told, a writer only gets the plain receipt
             if journal in authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"]).objects("read"):
                 raise gate.Erased(gone)
+            if again:  # a retry of a write from before the erasure: the receipt that it had, as before
+                _same_request(again, draft)
+                origin, origin_notice = again[4], again[5]
+            else:
+                origin, origin_notice = stored, notice
             request = {}
-            if notice == origins.REFUSED and draft.origin_requested in origins.CONFIRMABLE:
-                from . import confirm  # as the normal receipt has it, with the same shape; nothing is written
-                expires = conn.execute("SELECT now() + make_interval(hours => %s)", (confirm.hours(),)).fetchone()[0]
-                request = {"confirmation": {"url": confirm.url(draft.ref), "expires_at": confirm._iso(expires)}}
-            minimal = {"ref": draft.ref, "status": "recorded", "origin": stored, "origin_notice": notice, **request,
-                       **licence}
-            return minimal, False, minimal, []
-        again = _prior(conn, actor, draft.key) if draft.key else None
+            if origin_notice == origins.REFUSED and draft.origin_requested in origins.CONFIRMABLE:
+                from . import confirm  # as the normal receipt has it, with the same shape
+                if again:
+                    request = {"confirmation": confirm.receipt(conn, again[0], draft.ref)}
+                else:  # nothing is written: the same two keys, made now
+                    expires = conn.execute("SELECT now() + make_interval(hours => %s)", (confirm.hours(),)).fetchone()[0]
+                    request = {"confirmation": {"url": confirm.url(draft.ref), "expires_at": confirm._iso(expires)}}
+            minimal = {"ref": draft.ref, "status": "recorded", "origin": origin, "origin_notice": origin_notice,
+                       **request, **licence}
+            return minimal, again is not None, minimal, []
         if again:
             _same_request(again, draft)
             write_seq, seq, status, origin, origin_notice = again[0], again[1], "created" if again[2] else "existing", \

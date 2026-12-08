@@ -315,3 +315,12 @@ def erased_answers(conn, correlation_ids) -> set[str]:
     return {c for (c,) in conn.execute(
         "SELECT a.correlation_id FROM answer a JOIN erasure_item i ON i.kind = 'answer' AND i.ref = a.id "
         "WHERE a.correlation_id = ANY(%s)", (sorted(set(correlation_ids)),))}
+
+
+# The erasure (er_…) of a passage row aliased `{c}`: its own mark, else the record of the digest of its file. The record
+# decides, so a reader is right even when the row was not marked (yet).
+PASSAGE_ERASURE = ("coalesce((SELECT e.id FROM erasure e WHERE e.seq = {c}.erasure), "
+                   "(SELECT e.id FROM content_version v CROSS JOIN LATERAL jsonb_array_elements(v.manifest) m "
+                   " JOIN erasure_item i ON i.kind = 'digest' AND i.ref = m.value->>'sha256' "
+                   " JOIN erasure e ON e.seq = i.erasure WHERE v.book = {c}.book AND v.id = {c}.content_id "
+                   " AND m.value->>'path' = {c}.path LIMIT 1))")

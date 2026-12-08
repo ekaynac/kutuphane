@@ -349,3 +349,23 @@ def test_the_receipt_of_an_erased_note_has_the_keys_of_a_normal_one_even_when_a_
                 "options = NULL, choice = NULL WHERE id = %s", (seq, ref.split("@")[1]))
     erased = propose(env, writer(), text="personal data again", origin="human")
     assert "confirmation" in normal and set(erased) == set(normal) and set(erased["confirmation"]) == set(normal["confirmation"])
+
+
+def test_reopen_hides_a_source_that_only_the_record_names(env, key, fake):
+    aid = stored_answer(env, fake)
+    record(env, key, [{"kind": "digest", "ref": digest_of(env, "kitap", POLICY_FILE), "sha256": None}])
+    shown = answers.reopen(env, Actor(U), aid)  # no row is marked: the record decides
+    assert shown["body"] is None and shown["evidence"][0]["text"] is None and shown["evidence"][0]["erased"] is True
+    assert shown["erased"]["erasure"].startswith("er_")
+
+
+def test_a_retry_with_a_key_gets_the_receipt_it_had_before_the_erasure(env, key):
+    allow(env, J, "propose", user="user:w", agent="agent:w-1")
+    writer = lambda: mcp("agent:w-1", "user:w")  # noqa: E731
+    args = {"text": "personal data with a key", "origin": "human", "idempotency_key": "propose-key-1"}
+    first = propose(env, writer(), **args)
+    ref = first["ref"]
+    seq, _ = record(env, key, [{"kind": "note", "ref": ref.split("@")[1], "sha256": None}])
+    env.execute("UPDATE note SET erasure = %s, body = '[erased]', tsv = NULL, search = false, ai_input = false, "
+                "options = NULL, choice = NULL WHERE id = %s", (seq, ref.split("@")[1]))
+    assert propose(env, writer(), **args) == first
