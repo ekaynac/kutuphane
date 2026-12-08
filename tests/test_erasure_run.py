@@ -933,3 +933,32 @@ def test_a_link_a_folder_or_a_file_that_others_can_read_is_never_written_or_cut(
     os.mkfifo(fifo, 0o600)
     with pytest.raises(ValueError, match="regular file"):
         erasure.sync_external(env, fifo)
+
+
+def test_a_failed_package_with_a_broken_pax_header_is_cleared_and_the_erasure_goes_on(run_env, key):
+    env = run_env
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        info = tarfile.TarInfo("x.bin")
+        info.size = 4
+        info.pax_headers = {"GNU.sparse.map": "x,y", "GNU.sparse.size": "10", "GNU.sparse.major": "0",
+                            "GNU.sparse.minor": "1"}  # a sparse map that is not numbers: the reader raises ValueError
+        tar.addfile(info, io.BytesIO(b"abcd"))
+    pid = env.execute("INSERT INTO package_import (status, package, reasons) VALUES ('rejected', %s, '[]') RETURNING id",
+                      (out.getvalue(),)).fetchone()[0]  # `receive` itself raises on this archive (not part of this change)
+    assert erase(env, key, **scope_of(env))["changed"]
+    assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (pid,)).fetchone()[0]) == b""
+
+
+def test_the_hash_of_an_erased_package_in_the_record_is_the_hash_of_its_bytes(run_env, key, tmp_path):
+    import hashlib
+    env = run_env
+    info = signing.generate(tmp_path / "pkg.key")
+    private = signing.load_private(tmp_path / "pkg.key")
+    packages.trust(env, open(info["public_key"], "rb").read(), expected_fingerprint=info["fingerprint"], name="A",
+                   by="user:admin")
+    package = packages.export(env, "kitap", private)
+    pid = packages.receive(env, package)["id"]
+    erase(env, key, **scope_of(env))
+    (recorded,) = env.execute("SELECT sha256 FROM erasure_item WHERE kind = 'import' AND ref = %s", (str(pid),)).fetchone()
+    assert bytes(recorded) == hashlib.sha256(package).digest()

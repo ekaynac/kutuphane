@@ -379,6 +379,8 @@ NO_KEY = ("refused: an erasure is signed with the installation signing key; set 
 TOUCHED = ("blob", "chunk", "chunk_vector", "record_value", "answer", "package_import", "skill_frontmatter",
            "skill_scan", "runbook_feedback")
 MANIFEST_MEMBERS = ("MANIFEST.json", "MANIFEST.sig")
+# What reading an archive that someone else made can raise (a bad pax header is a ValueError, a short one an EOFError).
+UNREADABLE = (tarfile.TarError, ValueError, EOFError, OverflowError)
 
 
 def sources_erased(conn, sources) -> str | None:
@@ -465,14 +467,15 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
     unread = _unread_imports(conn, new) if new else []
     answer_rows = conn.execute("SELECT id, body FROM answer WHERE id = ANY(%s) AND erasure IS NULL ORDER BY id",
                                (plan["answers"],)).fetchall()
-    import_rows = conn.execute("SELECT id, package FROM package_import WHERE id = ANY(%s) AND erasure IS NULL "
-                               "ORDER BY id", (sorted({*plan["imports"], *unread}),)).fetchall()
+    # the hash is made in the database and a package is read one at a time: memory does not grow with their size
+    import_rows = conn.execute("SELECT id, encode(sha256(package), 'hex') FROM package_import WHERE id = ANY(%s) "
+                               "AND erasure IS NULL ORDER BY id", (sorted({*plan["imports"], *unread}),)).fetchall()
     if not (new or answer_rows or import_rows):
         return {"changed": False, "erasure": None, "counts": {}}
     items = ([{"kind": "digest", "ref": d, "sha256": None} for d in new]
              + [{"kind": "answer", "ref": i, "sha256": ids.sha256_hex(b.encode()) if b is not None else None}
                 for i, b in answer_rows]
-             + [{"kind": "import", "ref": str(i), "sha256": ids.sha256_hex(bytes(p))} for i, p in import_rows])
+             + [{"kind": "import", "ref": str(i), "sha256": h} for i, h in import_rows])
     counts = {**{k: v for k, v in plan["counts"].items() if k != "note"}, "digest": len(new),
               "package_import": len(import_rows)}
     record = body(datetime.now(timezone.utc), plan["ordered_by"], basis, request_ref, items,
@@ -513,8 +516,9 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
             f"UPDATE runbook_feedback t SET note = NULL, erasure = %(seq)s FROM {keyed} WHERE {on} "
             "AND t.erasure IS NULL AND t.note IS NOT NULL", arg).rowcount
     done["package_import"] = 0
-    for pid, package in import_rows:
-        _clear_import(conn, seq, sealed["id"], pid, bytes(package), pid in unread)
+    for pid, _ in import_rows:
+        package = bytes(conn.execute("SELECT package FROM package_import WHERE id = %s", (pid,)).fetchone()[0])
+        _clear_import(conn, seq, sealed["id"], pid, package, pid in unread)
         done["package_import"] += 1
     if done != {k: counts[k] for k in done}:  # the plan was computed under this lock: it cannot differ
         raise RuntimeError("the erasure and its plan disagree; nothing was erased")
@@ -555,7 +559,7 @@ def _holds(package: bytes, digests: set[str]) -> bool:
                     if digest.hexdigest() in digests:
                         return True
             return bool(package[tar.offset:].strip(b"\0"))
-    except tarfile.TarError:
+    except UNREADABLE:
         return True
 
 
@@ -565,7 +569,7 @@ def _manifest_only(package: bytes) -> bytes:
     try:
         with tarfile.open(fileobj=io.BytesIO(package), mode="r:") as tar:
             kept = {m.name: tar.extractfile(m).read() for m in tar if m.isreg() and m.name in MANIFEST_MEMBERS}
-    except tarfile.TarError:
+    except UNREADABLE:
         return b""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
