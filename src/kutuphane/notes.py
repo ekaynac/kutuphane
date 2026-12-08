@@ -385,7 +385,7 @@ def _passages_exist(conn, cites) -> None:
 
 def effective_standing(conn, seqs, w: int) -> dict:
     """{seq: (value, event seq)}: the latest Standing event with seq <= w, else ("pending", None) (§4.2). A note that
-    an erasure (D89) redacted at w is ("retired", its last event): its parts are gone, so nothing can sign it or
+    an erasure (D89) redacted is ("retired", its last event): its parts are gone, so nothing can sign it or
     fall back to pending, and no new Standing value exists. An approval
     that a person signed on the phone (an act event) counts only while the note's stored parts give the signed id
     (canonical.py, Astra review #19): an approval of other parts is not an approval of these, so the note is
@@ -394,7 +394,7 @@ def effective_standing(conn, seqs, w: int) -> dict:
                         "FROM unnest(%s::bigint[]) AS s(seq) "
                         "LEFT JOIN LATERAL (SELECT value, seq, act FROM standing_event WHERE note_seq = s.seq "
                         "AND seq <= %s ORDER BY seq DESC LIMIT 1) e ON true "
-                        "LEFT JOIN note n ON n.seq = s.seq AND n.erasure <= %s", (list(seqs), w, w)).fetchall()
+                        "LEFT JOIN note n ON n.seq = s.seq", (list(seqs), w)).fetchall()
     signed = {seq for seq, value, _, act, gone in rows if value == "approved" and act is not None and not gone}
     whole = canonical.intact(conn, signed)
     return {seq: ("retired" if gone else "pending" if value is None or (seq in signed and seq not in whole)

@@ -46,6 +46,7 @@ def test_a_redacted_note_is_retired_not_pending_and_has_no_text(env, key):
         item = shown(env, ref)
         assert item["standing"] == "retired" and item["text"] is None and item["withheld"] == "erased"
         assert item["erased"] == er and item["current"] is False
+    assert notes.effective_standing(env, seqs[:1], 1)[seqs[0]][0] == "retired"  # an older watermark does not bring it back
     # the second one keeps the event that approved it: the history stays, the standing is retired
     assert notes.effective_standing(env, [seqs[1]], notes.NOW)[seqs[1]][1] is not None
 

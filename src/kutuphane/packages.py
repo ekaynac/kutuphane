@@ -248,6 +248,16 @@ def _manifest(body: bytes) -> dict:
     return manifest
 
 
+def _holds_erased(conn, data: bytes) -> bool:
+    """D89: the package has a content member whose bytes an erasure removed (whatever else made it fail): its bytes
+    are not kept. A package that cannot be read as a tar holds none."""
+    try:
+        members = _members(data)
+    except PackageError:
+        return False
+    return bool(erasure.of_digests(conn, [ids.sha256_hex(d) for n, d in members.items() if n.startswith(CONTENT)]))
+
+
 def _verify(conn, members: dict[str, bytes], accept: frozenset = frozenset()) -> tuple[dict, list]:
     """Returns (manifest, source files). Raises PackageError with the first reason it is not acceptable. `accept`:
     the AcceptedFinding values of an approval (receipt accepts nothing)."""
@@ -350,7 +360,7 @@ def receive(conn, data: bytes, submitter: Actor | None = None) -> dict:
         manifest, files = _verify(conn, _members(data))
     except PackageError as exc:
         # an oversized input is not stored, only refused; nor is a package that holds erased bytes (D89)
-        kept = data if len(data) <= MAX_PACKAGE_BYTES and not isinstance(exc, ErasedFile) else b""
+        kept = data if len(data) <= MAX_PACKAGE_BYTES and not _holds_erased(conn, data) else b""
         pid = conn.execute("INSERT INTO package_import (status, package, reasons, submitted_by, submitted_for, "
                            "submitted_channel, submitted_client_id) VALUES ('rejected', %s, %s, %s, %s, %s, %s) "
                            "RETURNING id", (kept, Jsonb([str(exc)]), *who)).fetchone()[0]

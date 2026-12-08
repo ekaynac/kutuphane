@@ -281,3 +281,13 @@ def test_nothing_new_links_to_or_derives_from_an_erased_note_and_no_outcome_is_r
     with pytest.raises(gate.NotFound, match="no such note"):
         outcomes.record(env, mcp(), {"ref": ref, "task_ref": "task-1", "result": "passed",
                                       "idempotency_key": "outcome-key-1"})
+
+
+def test_a_package_that_fails_elsewhere_but_holds_erased_bytes_is_not_kept(env, key, tmp_path):
+    info = signing.generate(tmp_path / "bad.key")
+    private = signing.load_private(tmp_path / "bad.key")  # no trust: the receipt is refused before the files
+    package = packages.export(env, "kitap", private)
+    erase_file(env, key, RUNBOOK)
+    out = packages.receive(env, package)
+    assert out["status"] == "rejected" and out["reasons"] == ["signed by an unknown key"] and info
+    assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (out["id"],)).fetchone()[0]) == b""
