@@ -43,7 +43,14 @@ def seal(prev: bytes, record_body: dict, key) -> dict:
 
 def verify(conn, public=None) -> dict:
     """Walk the chain by `seq`: link, hash, id and (with `public`, an Ed25519 public key) the signature of each
-    record. {ok, records, signatures, first_bad_seq, problem}. Without a key the signatures are not checked."""
+    record. {ok, records, signatures, first_bad_seq, problem}. Without a key the signatures are not checked.
+    One snapshot: a record that is written while this runs is not half seen."""
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        return _walk(conn, public)
+
+
+def _walk(conn, public) -> dict:
     items: dict[int, list[dict]] = {}
     for seq, kind, ref, sha in conn.execute("SELECT erasure, kind, ref, sha256 FROM erasure_item"):
         items.setdefault(seq, []).append({"kind": kind, "ref": ref, "sha256": sha.hex() if sha else None})
@@ -232,8 +239,6 @@ def plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers=
     current = [{"book": b, "content_id": c} for b, c in conn.execute(
         "SELECT slug, current_content FROM book WHERE (slug, current_content) IN (SELECT * FROM unnest(%s::text[], "
         "%s::text[])) ORDER BY 1", ([v[0] for v in version_keys], [v[1] for v in version_keys]))]
-    unexamined = conn.execute("SELECT count(*) FROM package_import WHERE erasure IS NULL AND manifest IS NULL "
-                              "AND octet_length(package) > 0").fetchone()[0]
     result = {
         "v": 1, "ordered_by": by, "digests": digest_list, "counts": counts,
         "files": [{"book": b, "content_id": c, "path": p} for b, c, p in keys],
@@ -241,8 +246,10 @@ def plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers=
         "review": [{"kind": "note", "book": b, "ref": n} for b, n in review if b in held],
         "unresolved": [{"kind": "deliveries", "events": deliveries[0], "principals": deliveries[1]},
                        {"kind": "exports", "signed_packages_of_these_books": int(exported)},
-                       {"kind": "review_in_books_without_curate", "n": sum(1 for b, _ in review if b not in held)},
-                       {"kind": "imports_not_readable", "n": unexamined}],
+                       # Fixed notes, no counts: a count would tell what exists outside the books of `by`.
+                       {"kind": "review_not_listed", "note": "notes in books where --by lacks curate are not listed"},
+                       {"kind": "imports_not_readable", "note": "a received package that failed verification has no "
+                                                                "manifest; its files are not looked up"}],
         "warnings": [{"kind": "current_version", **c} for c in current],
     }
     return {**result, "plan_digest": hashlib.sha256(ids.canonical(result)).hexdigest()}

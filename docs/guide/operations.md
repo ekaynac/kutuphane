@@ -1166,10 +1166,12 @@ kutuphane erase verify
 - `plan` writes nothing and shows no content. It prints counts per table, the digests, the `(book, content_id, path)`
   list, the notes (a note derived from an erased passage, directly or through other notes, is erased whole), the
   answers that used the passages, the package imports, and a `plan_digest`: the SHA-256 of the plan.
-- `review` lists the notes that only cite or link an erased passage. They stay, and the person decides on each.
-  `unresolved` lists what Kütüphane cannot reach or cannot see: reads that delivered the files, packages that this
-  installation signed for these books (copies outside the database), notes in books without `curate`, and received
-  packages whose files it cannot read. `warnings` shows a version that is the current one of its book: publish a
+- `review` lists the notes that only cite or link an erased passage, in the books where `--by` holds `curate`. They
+  stay, and the person decides on each. `unresolved` lists what Kütüphane cannot reach or cannot see: reads that
+  delivered the files and packages that this installation signed for these books (copies outside the database; counts
+  of the touched books only), and two fixed notes: notes in books without `curate` are not listed, and a received
+  package that failed verification has no manifest, so its files are not looked up. The plan shows nothing about
+  books where `--by` lacks `curate`. `warnings` shows a version that is the current one of its book: publish a
   version without the file first.
 - `verify` walks the chain of erasure records: each record must link to the one before, give its hash and carry a valid
   signature of the installation key (`KUTUPHANE_SIGNING_KEY`, the key of the packages). It prints `ok` or the first

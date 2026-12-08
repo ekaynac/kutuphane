@@ -494,3 +494,28 @@ def test_kept_runbook_feedback_gets_the_mark_and_is_counted(conn, okf_dir):  # 0
     authz.grant(conn, "book:alfa", "curate", CURATOR)
     out = erasure.plan(conn, by=CURATOR, files=[f"alfa/runbook/yedek-geri-yukleme.md@{content}"])
     assert out["counts"]["runbook_feedback"] == 1
+
+
+def test_a_plan_tells_nothing_about_what_lies_outside_the_books_of_the_caller(env):
+    nobody = "user:niemand"  # holds curate nowhere
+    scope = {"by": nobody, "digests": ["0" * 64]}
+    empty = erasure.plan(env, **scope)
+    propose(env, mcp(), text="a note in a journal of another team", citations=[handle(env, "kitap")])
+    env.execute("INSERT INTO package_import (status, package, reasons) VALUES ('rejected', '\\x01', '[\"x\"]')")
+    env.execute("INSERT INTO access_event (correlation_id, principal, action, object, mode, allowed, reason) "
+                "VALUES ('c', 'user:x', 'read', 'book:kitap', 'read', true, 'r')")
+    again = erasure.plan(env, **scope)
+    assert again == empty and empty["counts"]["note"] == 0 and empty["review"] == []
+    passage = handle(env, "kitap")  # a digest that does hold a passage of a book: refused, nothing leaks
+    path = passage.split("/", 2)[2].rsplit("#", 1)[0]
+    with pytest.raises(PermissionError, match="^refused: --by must hold curate on every book this erasure touches"):
+        erasure.plan(env, by=nobody, digests=[digest_of(env, "kitap", path)])
+
+
+def test_verify_reads_one_snapshot(conn, key, monkeypatch):
+    chain(conn, key, 2)
+    levels = []
+    real = erasure.record_hash
+    monkeypatch.setattr(erasure, "record_hash", lambda *a: levels.append(
+        conn.execute("SHOW transaction_isolation").fetchone()[0]) or real(*a))
+    assert erasure.verify(conn, key.public_key())["ok"] and set(levels) == {"repeatable read"}
