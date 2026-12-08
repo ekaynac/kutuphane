@@ -1224,7 +1224,9 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
 - **The same plan twice** changes nothing: the second run says `already applied; nothing changed`, prints the same
   record, and runs the vacuum again. It needs the same right: `--by` must hold `curate` on every book that the record
   touched. The record keeps a hash of the scope flags; the digest of a plan that was run for one scope is refused for
-  another. A new plan for a file that is already erased erases only what is new.
+  another. A new plan for a file that is already erased erases only what is new; if nothing is new, `run` prints
+  `already erased by: er_…` and `vacuum: not run` (it checked nothing): to vacuum and check again, run the command of
+  that earlier erasure again.
 - **Notes:** this version does not erase notes. A plan that lists a note (`--note`, or a note derived from an erased
   passage) is refused. Notes and the closure of `derived_from` come in a later version.
 - `verify --external FILE` also reads the external copy. Every record in it must be in the chain, once, in the order of

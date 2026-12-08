@@ -762,8 +762,10 @@ def cmd_erase_run(conn, args) -> int:
                         else "nothing to erase: everything in this plan is already erased"))
     if out["counts"]:
         print("counts: " + ", ".join(f"{k}={v}" for k, v in sorted(out["counts"].items())))
+    if out.get("earlier"):
+        print("already erased by: " + ", ".join(out["earlier"]))
     print(f"vacuum: {out['vacuum']}")
-    code = 0 if out["vacuum"] == "ok" else 1
+    code = 0 if out["vacuum"] == "ok" or out["vacuum"].startswith("not run") else 1
     if target is not None:
         try:
             added = erasure.sync_external(conn, target)

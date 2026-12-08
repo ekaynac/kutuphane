@@ -1010,7 +1010,24 @@ def test_a_role_that_cannot_see_other_sessions_snapshots_does_not_get_vacuum_ok(
     finally:
         env.execute("DROP ROLE kut_blind_t")
     monkeypatch.setattr(erasure, "_sees_sessions", lambda conn: False)
-    out = erase(env, key, **scope_of(env))
+    scope = scope_of(env)
+    plan = erasure.plan(env, by=BY, **scope)["plan_digest"]
+    out = erase(env, key, plan=plan, **scope)
     assert out["changed"] and out["vacuum"].startswith("unverified") and "pg_read_all_stats" in out["vacuum"]
     monkeypatch.undo()
-    assert erase(env, key, **scope_of(env))["vacuum"] == "ok"  # a role that sees the sessions: the same command again
+    assert erase(env, key, plan=plan, **scope)["vacuum"] == "ok"  # a role that sees the sessions: the same command again
+
+
+def test_a_new_plan_after_a_blocked_vacuum_does_not_report_ok(run_env, conn2, key):
+    env = run_env
+    scope = scope_of(env)
+    conn2.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    conn2.execute("SELECT 1")
+    first = erase(env, key, **scope)
+    assert first["vacuum"].startswith("blocked")
+    again = erase(env, key, **scope)  # a new plan of the same scope: nothing is new, so nothing is vacuumed or checked
+    assert not again["changed"] and again["erasure"] is None and again["earlier"] == [first["erasure"]]
+    assert again["vacuum"].startswith("not run") and not again["vacuum"].startswith("ok")
+    conn2.execute("COMMIT")
+    plan = env.execute("SELECT summary->>'plan' FROM erasure").fetchone()[0]
+    assert erase(env, key, plan=plan, **scope)["vacuum"] == "ok"  # the command of the earlier erasure checks it again

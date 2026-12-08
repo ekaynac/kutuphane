@@ -401,7 +401,8 @@ def run(conn, key, *, by: str, plan_digest: str, basis: str, request_ref: str, *
     """Erase what the plan lists, in one transaction under the erasure lock, then VACUUM (FULL) the changed tables.
     `scope` is the scope of `plan`; the plan is computed again here and must give `plan_digest`. `key`: the Ed25519
     installation key that signs the record. A plan that was run before changes nothing and returns its record.
-    {changed, erasure (er_… or None), counts, vacuum}. ValueError: a refusal (nothing was erased); PermissionError:
+    {changed, erasure (er_… or None), counts, vacuum, earlier (the records that already erased everything, when there
+    was nothing new)}. ValueError: a refusal (nothing was erased); PermissionError:
     `by` lacks curate on a touched book."""
     _check_by(by)
     if key is None:
@@ -463,7 +464,8 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
         raise ValueError(f"refused: {open_jobs} ask job(s) are open; run again when they have ended (nothing was erased)")
 
     digests = plan["digests"]
-    new = sorted(set(digests) - set(of_digests(conn, digests)))
+    gone = of_digests(conn, digests)
+    new = sorted(set(digests) - set(gone))
     unread = _unread_imports(conn, new) if new else []
     answer_rows = conn.execute("SELECT id, body FROM answer WHERE id = ANY(%s) AND erasure IS NULL ORDER BY id",
                                (plan["answers"],)).fetchall()
@@ -471,7 +473,7 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
     import_rows = conn.execute("SELECT id, encode(sha256(package), 'hex') FROM package_import WHERE id = ANY(%s) "
                                "AND erasure IS NULL ORDER BY id", (sorted({*plan["imports"], *unread}),)).fetchall()
     if not (new or answer_rows or import_rows):
-        return {"changed": False, "erasure": None, "counts": {}}
+        return {"changed": False, "erasure": None, "counts": {}, "earlier": sorted(set(gone.values()))}
     items = ([{"kind": "digest", "ref": d, "sha256": None} for d in new]
              + [{"kind": "answer", "ref": i, "sha256": ids.sha256_hex(b.encode()) if b is not None else None}
                 for i, b in answer_rows]
@@ -632,6 +634,9 @@ def _vacuum(conn, counts: dict, record_id: str | None) -> str:
     for reuse but leaves their bytes in the file (tried on PostgreSQL 17); FULL writes the table and its indexes anew.
     It locks the table while it runs. 'ok' only when no older snapshot held the old row versions before or after it;
     else 'blocked …' (the bytes stay until those end: run the command again). Else why it did not run."""
+    if record_id is None:  # this command erased nothing, so it has no snapshot to compare with and no table to vacuum
+        return ("not run: this command erased nothing, so it did not vacuum or check anything; run the command of the "
+                "earlier erasure again to vacuum and check its tables")
     tables = [t for t in TOUCHED if counts.get(t)]
     if not tables:
         return "ok"
