@@ -1216,17 +1216,19 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   chain that the file does not hold yet, in chain order, under the erasure lock. Keep that file apart from the
   backups: a restore from an old backup needs it to apply the erasure again (a later version). If the file could not
   be written, `run` says so (exit 1); run the same command again to write it. A file that others can read, or that is not the start of the chain (a gap, a duplicate, a foreign id, another
-  order), is refused and not changed. The file and its folder are flushed to disk on every call.
+  order, a record that differs from the database), is refused and not changed. The file and its folder are flushed to disk on every call.
 - **Output and exit codes:** `erasure: er_…`, `status`, `counts`, `vacuum: ok`, and the external copy.
   Never content. Exit 3: `--by` lacks `curate`. Exit 2: a refusal. Exit 1: the vacuum or the external copy failed
   (the erasure itself is committed).
 - **The same plan twice** changes nothing: the second run says `already applied; nothing changed`, prints the same
   record, and runs the vacuum again. It needs the same right: `--by` must hold `curate` on every book that the record
-  touched. A new plan for a file that is already erased erases only what is new.
+  touched. The record keeps a hash of the scope flags; the digest of a plan that was run for one scope is refused for
+  another. A new plan for a file that is already erased erases only what is new.
 - **Notes:** this version does not erase notes. A plan that lists a note (`--note`, or a note derived from an erased
   passage) is refused. Notes and the closure of `derived_from` come in a later version.
 - `verify --external FILE` also reads the external copy. Every record in it must be in the chain, once, in the order of
-  the chain. If one is not, `verify` exits 1 with `tail` (records were removed) or `order`.
+  the chain, and equal to the record there. If not, `verify` exits 1 with `tail` (records were removed), `order` or
+  `content`.
 
 **The vacuum.** After the commit, `run` runs `VACUUM (FULL)` on each table that it changed, outside the transaction.
 A plain `VACUUM` is not enough: it frees the rows for reuse and leaves their bytes in the file. `VACUUM (FULL)` writes

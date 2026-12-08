@@ -51,12 +51,13 @@ def seal(prev: bytes, record_body: dict, key) -> dict:
             "signature": key.sign(digest)}
 
 
-def verify(conn, public=None, external: list[str] | None = None) -> dict:
+def verify(conn, public=None, external: list[dict] | None = None) -> dict:
     """Walk the chain by `seq`: link, hash, id and (with `public`, an Ed25519 public key) the signature of each
     record. {ok, records, signatures, first_bad_seq, problem}. Without a key the signatures are not checked.
-    `external`: the ids of the records of a copy kept outside the database, in file order. Every one must be in the
-    chain, in chain order; else a tail (or a record) was cut: a chain cut at its end is still a valid chain.
-    One snapshot: a record that is written while this runs is not half seen."""
+    `external`: the records of a copy kept outside the database, in file order (`external_records`). Every one must be
+    in the chain, once, in chain order, and equal to the record of the chain; else a tail (or a record) was cut or
+    the copy was changed: a chain cut at its end is still a valid chain. One snapshot: a record that is written while
+    this runs is not half seen."""
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         result = _walk(conn, public)
@@ -70,14 +71,18 @@ def verify(conn, public=None, external: list[str] | None = None) -> dict:
         return result
 
 
-def _external_problem(conn, external: list[str]) -> str | None:
-    seqs = dict(conn.execute("SELECT id, seq FROM erasure WHERE id = ANY(%s)", (external,)).fetchall())
-    for rid in external:
+def _external_problem(conn, external: list[dict]) -> str | None:
+    listed = [r.get("id") for r in external]
+    seqs = dict(conn.execute("SELECT id, seq FROM erasure WHERE id = ANY(%s)", (listed,)).fetchall())
+    for rid in listed:
         if rid not in seqs:
             return (f"tail: record {rid} of the external copy is not in the chain; records were removed, or this "
                     "database is from before them")
-    if [seqs[r] for r in external] != sorted(seqs[r] for r in external) or len(set(external)) != len(external):
+    if [seqs[r] for r in listed] != sorted(seqs[r] for r in listed) or len(set(listed)) != len(listed):
         return "order: the external copy does not list the records once each, in the order of the chain"
+    for record in external:
+        if record != record_line(conn, record["id"]):
+            return f"content: record {record['id']} of the external copy differs from the record of the chain"
     return None
 
 
@@ -407,13 +412,24 @@ def run(conn, key, *, by: str, plan_digest: str, basis: str, request_ref: str, *
                          "80 characters; never a name or free text")
     with conn.transaction():
         lock(conn)  # the first statement: every later statement sees what committed before the lock was ours
+        fingerprint = _scope_fingerprint(scope)
         done = conn.execute("SELECT seq, id, summary FROM erasure WHERE summary->>'plan' = %s", (plan_digest,)).fetchone()
         if done:  # the same right as for the first run: a record is not handed to a person who lacks curate now
             _require_curate(conn, by, _record_books(conn, done[0]))
-            result = {"changed": False, "erasure": done[1], "counts": {k: v for k, v in done[2].items() if k != "plan"}}
+            if done[2].get("scope") != fingerprint:
+                raise ValueError("refused: this plan digest was run for another scope (nothing was changed)")
+            result = {"changed": False, "erasure": done[1],
+                      "counts": {k: v for k, v in done[2].items() if k not in ("plan", "scope")}}
         else:
-            result = _apply(conn, key, plan_digest, basis, request_ref, {"by": by, **scope})
+            result = _apply(conn, key, plan_digest, fingerprint, basis, request_ref, {"by": by, **scope})
     return {**result, "vacuum": _vacuum(conn, result["counts"])}
+
+
+def _scope_fingerprint(scope: dict) -> str:
+    """A hash of what the person named (digests, files, versions, notes, answers; not who): the record keeps it, so
+    the same plan digest cannot be run again for another scope. Names are hashed, not stored."""
+    named = {k: sorted(scope.get(k) or ()) for k in ("digests", "files", "versions", "notes", "answers")}
+    return hashlib.sha256(ids.canonical(named)).hexdigest()
 
 
 def _record_books(conn, seq: int) -> list[str]:
@@ -430,7 +446,7 @@ def _record_books(conn, seq: int) -> list[str]:
         "AND i.kind = 'digest') t WHERE b IS NOT NULL", {"s": seq})]
 
 
-def _apply(conn, key, plan_digest: str, basis: str, request_ref: str, scope: dict) -> dict:
+def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_ref: str, scope: dict) -> dict:
     plan, work = _plan(conn, **scope)
     if plan["plan_digest"] != plan_digest:
         raise ValueError("refused: the plan changed since it was read; run `erase plan` again, check it, and use its "
@@ -459,7 +475,7 @@ def _apply(conn, key, plan_digest: str, basis: str, request_ref: str, scope: dic
     counts = {**{k: v for k, v in plan["counts"].items() if k != "note"}, "digest": len(new),
               "package_import": len(import_rows)}
     record = body(datetime.now(timezone.utc), plan["ordered_by"], basis, request_ref, items,
-                  {"plan": plan_digest, **counts})
+                  {"plan": plan_digest, "scope": fingerprint, **counts})
     last = conn.execute("SELECT hash FROM erasure ORDER BY seq DESC LIMIT 1").fetchone()
     sealed = seal(bytes(last[0]) if last else GENESIS, record, key)
     seq = conn.execute(
@@ -618,7 +634,8 @@ def sync_external(conn, path) -> int:
     """Bring the external JSONL (created 0600) up to the chain: write, in chain order, every record that the file does
     not hold yet. Under the erasure lock, which is taken before the file is looked at, so two runs cannot write their
     records in the wrong order or twice, and a record that an earlier attempt missed is written now. The file must
-    already be the start of the chain, once each and in order; else it is refused and not changed. A last line that an
+    already be the start of the chain, once each, in order and equal to the records of the database; else it is
+    refused and not changed. A last line that an
     earlier write did not finish is cut off first. The file and its folder are flushed to disk on every call, so a
     success is reported only after that. Returns the number of records written."""
     path = Path(path)
@@ -630,9 +647,9 @@ def sync_external(conn, path) -> int:
         chain = [rid for (rid,) in conn.execute("SELECT id FROM erasure ORDER BY seq")]
         records, cut, newline = ([], None, False) if new else _read_copy(path)
         listed = [r.get("id") for r in records]
-        if listed != chain[:len(listed)]:
-            raise ValueError(f"{path} is not the start of the chain of erasure records, once each and in order; it was "
-                             "not changed")
+        if listed != chain[:len(listed)] or any(r != record_line(conn, r["id"]) for r in records):
+            raise ValueError(f"{path} is not the start of the chain of erasure records, once each, in order and as "
+                             "the database holds them; it was not changed")
         todo = chain[len(listed):]
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
@@ -655,11 +672,11 @@ def sync_external(conn, path) -> int:
     return len(todo)
 
 
-def external_ids(path) -> list[str]:
-    """The ids of the records of an external copy, in file order."""
+def external_records(path) -> list[dict]:
+    """The records of an external copy, in file order."""
     records, cut, _ = _read_copy(Path(path))
     if cut is not None:
         raise ValueError(f"{path} ends with a line that is not a whole record; run `erase run --append-to` again")
-    if not records or not all(isinstance(r.get("id"), str) for r in records):
+    if not records or not all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in records):
         raise ValueError(f"{path} holds no erasure record, or a line without an id")
-    return [r["id"] for r in records]
+    return records

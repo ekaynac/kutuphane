@@ -737,8 +737,8 @@ def cmd_erase_plan(conn, args) -> int:
 def cmd_erase_verify(conn, args) -> int:
     """D89: walk the chain of erasure records and check the signatures with the installation key
     (KUTUPHANE_SIGNING_KEY). `--links-only` checks links and hashes alone, for a key that is lost (it says so).
-    `--external FILE`: every record of that copy must be in the chain, once, in the order of the chain."""
-    listed = erasure.external_ids(args.external) if args.external else None
+    `--external FILE`: every record of that copy must be in the chain, once, in the order of the chain, and equal to it."""
+    listed = erasure.external_records(args.external) if args.external else None
     result = erasure.verify(conn, None if args.links_only else signing.load_private().public_key(), listed)
     _print(result)
     return 0 if result["ok"] else 1

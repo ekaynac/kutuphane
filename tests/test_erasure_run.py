@@ -593,7 +593,7 @@ def test_verify_finds_a_missing_tail_with_the_external_copy(conn, key, owner_cli
     chain(conn, key, 3)
     external = tmp_path / "e.jsonl"
     assert erasure.sync_external(conn, external) == 3
-    listed = erasure.external_ids(external)
+    listed = erasure.external_records(external)
     assert erasure.verify(conn, key.public_key(), listed)["external"] == "ok"
     owner(conn, "DELETE FROM erasure_item WHERE erasure = (SELECT max(seq) FROM erasure)")
     owner(conn, "DELETE FROM erasure WHERE seq = (SELECT max(seq) FROM erasure)")
@@ -609,7 +609,7 @@ def test_verify_finds_a_missing_tail_with_the_external_copy(conn, key, owner_cli
 
 def test_a_cut_tail_is_found_even_when_the_last_line_of_the_copy_is_an_older_record(conn, key):
     chain(conn, key, 3)
-    first, second, third = [r[0] for r in conn.execute("SELECT id FROM erasure ORDER BY seq")]
+    first, second, third = [erasure.record_line(conn, r[0]) for r in conn.execute("SELECT id FROM erasure ORDER BY seq")]
     owner(conn, "DELETE FROM erasure_item WHERE erasure = (SELECT max(seq) FROM erasure)")
     owner(conn, "DELETE FROM erasure WHERE seq = (SELECT max(seq) FROM erasure)")
     # the copy lists the newest record before an older one (two runs that wrote in the wrong order): still found
@@ -619,6 +619,9 @@ def test_a_cut_tail_is_found_even_when_the_last_line_of_the_copy_is_an_older_rec
     assert erasure.verify(conn, key.public_key(), [second, first])["problem"].startswith("order")
     assert erasure.verify(conn, key.public_key(), [first, first])["problem"].startswith("order")
     assert erasure.verify(conn, key.public_key(), [first, second])["external"] == "ok"
+    # the id is right and the body is not: the copy cannot be used to apply the record again
+    for field, value in (("items", []), ("hash", "0" * 64), ("signature", "0" * 128), ("summary", {})):
+        assert erasure.verify(conn, key.public_key(), [{**first, field: value}])["problem"].startswith("content")
 
 
 def test_the_external_copy_holds_every_record_once_in_chain_order_whenever_it_is_written(run_env, key, tmp_path):
@@ -731,7 +734,7 @@ def test_two_writers_of_a_new_external_copy_write_every_record_once(run_env, con
     for t in threads:
         t.join(30)
     assert not errors and sorted(written) == [0, 2]
-    assert erasure.verify(env, key.public_key(), erasure.external_ids(external))["external"] == "ok"
+    assert erasure.verify(env, key.public_key(), erasure.external_records(external))["external"] == "ok"
 
 
 def test_a_short_write_is_finished_and_a_failed_write_is_repaired_by_the_next_run(run_env, key, tmp_path, monkeypatch):
@@ -748,7 +751,7 @@ def test_a_short_write_is_finished_and_a_failed_write_is_repaired_by_the_next_ru
     monkeypatch.setattr(os, "write", short)
     assert erasure.sync_external(env, external) == 2 and len(calls) > 2
     monkeypatch.setattr(os, "write", real)
-    assert erasure.verify(env, key.public_key(), erasure.external_ids(external))["external"] == "ok"
+    assert erasure.verify(env, key.public_key(), erasure.external_records(external))["external"] == "ok"
     external.unlink()
 
     def full(fd, data):  # two thirds of the data, then the disk is full
@@ -759,10 +762,10 @@ def test_a_short_write_is_finished_and_a_failed_write_is_repaired_by_the_next_ru
         erasure.sync_external(env, external)
     monkeypatch.setattr(os, "write", real)
     with pytest.raises(ValueError):  # a torn last line is not read as a copy
-        erasure.external_ids(external)
+        erasure.external_records(external)
     assert erasure.sync_external(env, external) == 1  # the next run cuts the torn line and writes that record again
     assert len(external.read_text().splitlines()) == 2
-    assert erasure.verify(env, key.public_key(), erasure.external_ids(external))["external"] == "ok"
+    assert erasure.verify(env, key.public_key(), erasure.external_records(external))["external"] == "ok"
     external.write_bytes(external.read_bytes().rstrip(b"\n"))  # a whole last record that lacks its newline
     erase(env, key, **scope_of(env, "index.md"))
     assert erasure.sync_external(env, external) == 1 and len(external.read_text().splitlines()) == 3
@@ -800,3 +803,30 @@ def test_a_copy_that_is_not_the_start_of_the_chain_is_refused_and_not_changed(ru
         with pytest.raises(ValueError, match="start of the chain"):
             erasure.sync_external(env, external)
         assert external.read_text() == text, name
+
+
+def test_a_copy_with_the_right_ids_and_a_changed_record_is_refused_and_not_changed(run_env, key, tmp_path):
+    env = run_env
+    erase(env, key, **scope_of(env, RUNBOOK))
+    external = tmp_path / "e.jsonl"
+    erasure.sync_external(env, external)
+    erase(env, key, **scope_of(env, POLICY_FILE))
+    record = json.loads(external.read_text().splitlines()[0])
+    record["items"][0]["ref"] = "f" * 64
+    text = json.dumps(record) + "\n"
+    external.write_text(text)
+    with pytest.raises(ValueError, match="as the database holds them"):
+        erasure.sync_external(env, external)
+    assert external.read_text() == text
+
+
+def test_a_plan_digest_that_was_run_for_one_scope_is_not_accepted_for_another(run_env, key):
+    env = run_env
+    plan = erasure.plan(env, by=BY, **scope_of(env, RUNBOOK))["plan_digest"]
+    erase(env, key, plan=plan, **scope_of(env, RUNBOOK))
+    before = tables_state(env)
+    with pytest.raises(ValueError, match="another scope"):
+        erase(env, key, plan=plan, **scope_of(env, POLICY_FILE))
+    assert tables_state(env) == before
+    assert env.execute("SELECT count(*) FROM chunk WHERE path = %s AND erasure IS NULL", (POLICY_FILE,)).fetchone()[0] > 0
+    assert not erase(env, key, plan=plan, **scope_of(env, RUNBOOK))["changed"]  # the same scope, in another order too
