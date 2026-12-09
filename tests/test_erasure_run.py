@@ -1253,3 +1253,17 @@ def test_a_v7_tar_inside_a_member_of_a_failed_package_clears_it(run_env, key):
     erase(env, key, **scope_of(env))
     now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
     assert now[pid] == b"" and now[other] != b""
+
+
+def test_a_zip_with_a_prefix_inside_a_member_of_a_failed_package_clears_it(run_env, key):
+    env = run_env
+    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
+                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
+    inner = b"#!/bin/sh\nexit 0\n" + _zip(data)  # a self-extracting form: valid zip, no signature at the start
+    assert not inner.startswith(b"PK") and data not in inner
+    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
+    pid = packages.receive(env, tar_of({**keep, "inner.sfx": inner}))["id"]
+    other = packages.receive(env, tar_of({**keep, "plain.bin": b"just some bytes"}))["id"]
+    erase(env, key, **scope_of(env))
+    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
+    assert now[pid] == b"" and now[other] != b""

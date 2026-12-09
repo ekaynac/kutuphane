@@ -564,11 +564,14 @@ def _holds(package: bytes, digests: set[str]) -> bool:
                     if member.issparse() or member.size > len(package):
                         return True
                     digest, source = hashlib.sha256(), tar.extractfile(member)
-                    first = True
+                    first, carry = True, b""
                     while chunk := source.read(1 << 20):
                         if first and _is_container(chunk):
                             return True
-                        first = False
+                        # a zip may start with any prefix (a self-extracting file); its end record says what it is
+                        if _ZIP_END in carry + chunk:
+                            return True
+                        first, carry = False, chunk[-(len(_ZIP_END) - 1):]
                         digest.update(chunk)
                     if digest.hexdigest() in digests:
                         return True
@@ -579,6 +582,9 @@ def _holds(package: bytes, digests: set[str]) -> bool:
 
 # The first bytes of an archive or a compressed stream: gzip, bzip2, xz, zstd, zip, zlib; a tar has `ustar` at 257.
 _CONTAINER_MAGIC = (b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd", b"PK\x03\x04", b"PK\x05\x06")
+
+
+_ZIP_END = b"PK\x05\x06"  # the end-of-central-directory record, which every zip has, whatever precedes it
 
 
 def _is_zlib(head: bytes) -> bool:
