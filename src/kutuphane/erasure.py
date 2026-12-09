@@ -587,8 +587,21 @@ def _is_zlib(head: bytes) -> bool:
     return len(head) >= 2 and head[0] & 0x0F == 8 and head[0] >> 4 <= 7 and (head[0] * 256 + head[1]) % 31 == 0
 
 
+def _is_tar_header(head: bytes) -> bool:
+    """A tar header of any format (V7, ustar, GNU, pax): 512 bytes whose checksum field (the octal sum of the bytes with
+    that field read as spaces) is right. A block of zeros is not one."""
+    if len(head) < 512 or not any(head[:512]):
+        return False
+    field = head[148:156].strip(b"\0 ")
+    if not field or any(c not in b"01234567" for c in field):
+        return False
+    return int(field, 8) in (sum(head[:148]) + 8 * 32 + sum(head[156:512]),
+                             sum(b if b < 128 else b - 256 for b in head[:148]) + 8 * 32
+                             + sum(b if b < 128 else b - 256 for b in head[156:512]))
+
+
 def _is_container(head: bytes) -> bool:
-    return head.startswith(_CONTAINER_MAGIC) or head[257:262] == b"ustar" or _is_zlib(head)
+    return head.startswith(_CONTAINER_MAGIC) or _is_tar_header(head) or _is_zlib(head)
 
 
 def _manifest_only(package: bytes) -> bytes:

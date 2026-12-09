@@ -1220,3 +1220,36 @@ def test_a_member_of_an_unknown_type_that_carries_the_file_gzipped_clears_the_fa
     erase(env, key, **scope_of(env))
     now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
     assert now[pid] == b"" and now[keep] != b""
+
+
+def v7_tar(members: dict[str, bytes]) -> bytes:
+    """A tar in the old V7 format: no `ustar` marker anywhere."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        for name, payload in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+    raw = bytearray(out.getvalue())
+    for at in range(0, len(raw) - 512, 512):
+        if raw[at + 257:at + 265] and any(raw[at:at + 100]):  # a header block: blank magic and version, redo the checksum
+            raw[at + 257:at + 265] = bytes(8)
+            raw[at + 148:at + 156] = b" " * 8
+            raw[at + 148:at + 156] = b"%06o\0 " % sum(raw[at:at + 512])
+            break
+    return bytes(raw)
+
+
+def test_a_v7_tar_inside_a_member_of_a_failed_package_clears_it(run_env, key):
+    import gzip
+    env = run_env
+    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
+                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
+    inner = v7_tar({"a.gz": gzip.compress(data)})
+    assert inner[257:262] != b"ustar" and data not in inner and not inner.startswith(b"\x1f\x8b")
+    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
+    pid = packages.receive(env, tar_of({**keep, "inner.bin": inner}))["id"]
+    other = packages.receive(env, tar_of({**keep, "plain.bin": b"\x00" * 600 + b"not a header"}))["id"]
+    erase(env, key, **scope_of(env))
+    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
+    assert now[pid] == b"" and now[other] != b""
