@@ -1168,8 +1168,8 @@ kutuphane erase verify [--external /safe/place/erasures.jsonl]
 - `review` lists the notes that only cite or link an erased passage, in the books where `--by` holds `curate`. They
   stay, and the person decides on each. `unresolved` lists what Kütüphane cannot reach or cannot see: reads that
   delivered the files and packages that this installation signed for these books (copies outside the database; counts
-  of the touched books only), and two fixed notes: notes in books without `curate` are not listed, and a received
-  package that failed verification has no manifest, so its files are not looked up. The plan shows nothing about
+  of the touched books only), and two fixed notes: notes in books without `curate` are not listed, and every received
+  package that failed verification has no manifest and is not looked up: `run` clears the bytes of all of them. The plan shows nothing about
   books where `--by` lacks `curate`. `warnings` shows a version that is the current one of its book: publish a
   version without the file first.
 - `verify` walks the chain of erasure records: each record must link to the one before, give its hash and carry a valid
@@ -1205,8 +1205,14 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   **What it redacts** (the row stays, the content goes): passage text and index (`chunk`), the body of a stored
   answer that used the passages (the question of the asker stays), a received package (it keeps `MANIFEST.json` and
   `MANIFEST.sig`, and a package that waited for approval is rejected), the skill front matter and scan findings of an
-  erased `SKILL.md`, and the free note of kept runbook feedback. A received package that failed verification has no
-  manifest: `run` reads its tar and clears it when an erased file is in it anywhere (a member of any name, data after the end of the archive, a tar inside a member), when it holds data that the tar reader does not read, when a member is sparse or claims more bytes than the package holds (such a member is not opened), when a member is itself an archive or a compressed stream (gzip, bzip2, xz, zstd, zip, zlib, tar; it is not opened), or when it cannot be read as a tar. A file that someone hid in a package by other means (encoded or encrypted) cannot be found. A very short erased file can match by chance: such a package is cleared too. Every touched row gets the
+  erased `SKILL.md`, and the free note of kept runbook feedback. **Every received package that failed verification
+  loses its bytes in every `erase run`, whatever the scope** (the rows and their reasons, hashes and times stay; the
+  record holds the hash of each upload). Such a package has no manifest, so no one can say safely which files it holds:
+  a package is an archive that anyone can build in any format (nested, compressed, encoded), and a check that looks for
+  an erased file can always be passed by a new format. So `run` does not read these packages at all and clears all of
+  them that were received before the run (receiving takes the same lock, so none arrives meanwhile). Packages that were
+  admitted (they have a manifest) lose only their file members and keep `MANIFEST.json` and `MANIFEST.sig`; one that
+  lists none of the erased files is not touched. Every touched row gets the
   `erasure` mark.
 - **What stays:** the ids, the content hashes (digest, `nt_…` ids, answer and package hashes), the file names and
   paths in manifests and in the access log, the rights, origin and acceptance records, and the question of a stored

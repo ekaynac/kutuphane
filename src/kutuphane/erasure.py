@@ -313,8 +313,9 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
                        {"kind": "exports", "signed_packages_of_these_books": int(exported)},
                        # Fixed notes, no counts: a count would tell what exists outside the books of `by`.
                        {"kind": "review_not_listed", "note": "notes in books where --by lacks curate are not listed"},
-                       {"kind": "imports_not_readable", "note": "a received package that failed verification has no "
-                                                                "manifest; its files are not looked up"}],
+                       {"kind": "imports_not_readable", "note": "every received package that failed verification "
+                                                                "has no manifest and is not looked up; `run` clears "
+                                                                "the bytes of all of them"}],
         "warnings": [{"kind": "current_version", **c} for c in current],
     }
     work = {"keys": keys, "skill_files": skill_files, "scans": [r[3] for r in scans]}
@@ -471,18 +472,20 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
     digests = plan["digests"]
     gone = of_digests(conn, digests)
     new = sorted(set(digests) - set(gone))
-    unread = _unread_imports(conn, new) if new else []
     answer_rows = conn.execute("SELECT id, body FROM answer WHERE id = ANY(%s) AND erasure IS NULL ORDER BY id",
                                (plan["answers"],)).fetchall()
-    # the hash is made in the database and a package is read one at a time: memory does not grow with their size
-    import_rows = conn.execute("SELECT id, encode(sha256(package), 'hex') FROM package_import WHERE id = ANY(%s) "
-                               "AND erasure IS NULL ORDER BY id", (sorted({*plan["imports"], *unread}),)).fetchall()
+    # An admitted package (it has a manifest) that lists an erased file keeps its manifest and signature. A package that
+    # failed verification has no manifest and cannot be searched safely, so EVERY such package that was received before
+    # this run (the lock is held: none can arrive meanwhile) loses its bytes, unread. The hash is made in the database.
+    import_rows = conn.execute(
+        "SELECT id, encode(sha256(package), 'hex'), manifest IS NULL FROM package_import WHERE erasure IS NULL AND "
+        "(id = ANY(%s) OR (manifest IS NULL AND octet_length(package) > 0)) ORDER BY id", (plan["imports"],)).fetchall()
     if not (new or answer_rows or import_rows):
         return {"changed": False, "erasure": None, "counts": {}, "earlier": sorted(set(gone.values()))}
     items = ([{"kind": "digest", "ref": d, "sha256": None} for d in new]
              + [{"kind": "answer", "ref": i, "sha256": ids.sha256_hex(b.encode()) if b is not None else None}
                 for i, b in answer_rows]
-             + [{"kind": "import", "ref": str(i), "sha256": h} for i, h in import_rows])
+             + [{"kind": "import", "ref": str(i), "sha256": h} for i, h, _ in import_rows])
     counts = {**{k: v for k, v in plan["counts"].items() if k != "note"}, "digest": len(new),
               "package_import": len(import_rows)}
     record = body(datetime.now(timezone.utc), plan["ordered_by"], basis, request_ref, items,
@@ -523,91 +526,12 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
             f"UPDATE runbook_feedback t SET note = NULL, erasure = %(seq)s FROM {keyed} WHERE {on} "
             "AND t.erasure IS NULL AND t.note IS NOT NULL", arg).rowcount
     done["package_import"] = 0
-    for pid, _ in import_rows:
-        package = bytes(conn.execute("SELECT package FROM package_import WHERE id = %s", (pid,)).fetchone()[0])
-        _clear_import(conn, seq, sealed["id"], pid, package, pid in unread)
+    for pid, _, failed in import_rows:
+        _clear_import(conn, seq, sealed["id"], pid, failed)
         done["package_import"] += 1
     if done != {k: counts[k] for k in done}:  # the plan was computed under this lock: it cannot differ
         raise RuntimeError("the erasure and its plan disagree; nothing was erased")
     return {"changed": True, "erasure": sealed["id"], "counts": counts}
-
-
-def _unread_imports(conn, digests: list[str]) -> list[int]:
-    """The received packages that failed verification (no manifest, so the plan cannot find their files) and keep
-    an erased file, or cannot be read as a tar: once a digest is erased, such a package cannot be shown clean."""
-    candidates = [pid for (pid,) in conn.execute("SELECT id FROM package_import WHERE manifest IS NULL AND erasure IS NULL "
-                                                 "AND octet_length(package) > 0 ORDER BY id").fetchall()]
-    found = set()
-    for pid in candidates:  # one package in memory at a time
-        if _holds(bytes(conn.execute("SELECT package FROM package_import WHERE id = %s", (pid,)).fetchone()[0]),
-                  set(digests)):
-            found.add(pid)
-    rest = [pid for pid in candidates if pid not in found]
-    if rest:  # the bytes of an erased file anywhere in the package: the database compares, no file is read here
-        found |= {pid for (pid,) in conn.execute(
-            "SELECT DISTINCT p.id FROM package_import p JOIN blob b ON b.sha256 = ANY(%s) WHERE p.id = ANY(%s) "
-            "AND octet_length(b.data) > 0 AND position(b.data in p.package) > 0", (digests, rest))}
-    return sorted(found)
-
-
-def _holds(package: bytes, digests: set[str]) -> bool:
-    """The package may keep an erased file: a regular member (any name) is one, data lies after the end of the archive,
-    a member is sparse or claims more bytes than the package has (it is not opened: its size is not trusted), or it
-    cannot be read as a tar. A member that is itself an archive or a compressed stream (its first bytes say so) is not
-    opened: the package is cleared whole. A file that someone hid by other means (encoded, encrypted) cannot be found."""
-    try:
-        with tarfile.open(fileobj=io.BytesIO(package), mode="r:") as tar:
-            for member in tar:
-                if not member.isreg() and member.size:  # a type that the reader skips with its data: not inspected
-                    return True
-                if member.isreg():
-                    if member.issparse() or member.size > len(package):
-                        return True
-                    digest, source = hashlib.sha256(), tar.extractfile(member)
-                    first, carry = True, b""
-                    while chunk := source.read(1 << 20):
-                        if first and _is_container(chunk):
-                            return True
-                        # a zip may start with any prefix (a self-extracting file); its end record says what it is
-                        if _ZIP_END in carry + chunk:
-                            return True
-                        first, carry = False, chunk[-(len(_ZIP_END) - 1):]
-                        digest.update(chunk)
-                    if digest.hexdigest() in digests:
-                        return True
-            return bool(package[tar.offset:].strip(b"\0"))
-    except UNREADABLE:
-        return True
-
-
-# The first bytes of an archive or a compressed stream: gzip, bzip2, xz, zstd, zip, zlib; a tar has `ustar` at 257.
-_CONTAINER_MAGIC = (b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd", b"PK\x03\x04", b"PK\x05\x06")
-
-
-_ZIP_END = b"PK\x05\x06"  # the end-of-central-directory record, which every zip has, whatever precedes it
-
-
-def _is_zlib(head: bytes) -> bool:
-    """An RFC 1950 header, for any window size: method 8, a window of 2^(8+CINFO) with CINFO up to 7, and the two header
-    bytes a multiple of 31. It also matches some plain text by chance: the package is then cleared, which is the safe side."""
-    return len(head) >= 2 and head[0] & 0x0F == 8 and head[0] >> 4 <= 7 and (head[0] * 256 + head[1]) % 31 == 0
-
-
-def _is_tar_header(head: bytes) -> bool:
-    """A tar header of any format (V7, ustar, GNU, pax): 512 bytes whose checksum field (the octal sum of the bytes with
-    that field read as spaces) is right. A block of zeros is not one."""
-    if len(head) < 512 or not any(head[:512]):
-        return False
-    field = head[148:156].strip(b"\0 ")
-    if not field or any(c not in b"01234567" for c in field):
-        return False
-    return int(field, 8) in (sum(head[:148]) + 8 * 32 + sum(head[156:512]),
-                             sum(b if b < 128 else b - 256 for b in head[:148]) + 8 * 32
-                             + sum(b if b < 128 else b - 256 for b in head[156:512]))
-
-
-def _is_container(head: bytes) -> bool:
-    return head.startswith(_CONTAINER_MAGIC) or _is_tar_header(head) or _is_zlib(head)
 
 
 def _manifest_only(package: bytes) -> bytes:
@@ -628,22 +552,19 @@ def _manifest_only(package: bytes) -> bytes:
     return out.getvalue()
 
 
-def _clear_import(conn, seq: int, er: str, pid: int, package: bytes, unread: bool) -> None:
-    """The package keeps no content member; a package that was awaiting approval is rejected, so it cannot publish a
-    file that is gone. A package that failed verification has no manifest to keep: nothing of it stays."""
-    sql = ("UPDATE package_import SET package = %s, findings = '[]'::jsonb, diff = NULL, erasure = %s, "
-           "reasons = reasons || %s, decided_by = CASE WHEN status = 'verified' THEN ordered.who ELSE decided_by END, "
-           "decided_at = CASE WHEN status = 'verified' THEN now() ELSE decided_at END, "
-           "status = CASE WHEN status = 'verified' THEN 'rejected' ELSE status END "
-           "FROM (SELECT ordered_by AS who FROM erasure WHERE seq = %s) ordered WHERE id = %s")
-    for clean in ((b"",) if unread else (_manifest_only(package), b"")):
-        try:
-            with conn.transaction():
-                conn.execute(sql, (clean, seq, Jsonb([f"erased ({er})"]), seq, pid))
-            return
-        except psycopg.errors.RaiseException:  # a package of another form: the next, emptier form
-            continue
-    raise RuntimeError("a package could not be cleared; nothing was erased")
+def _clear_import(conn, seq: int, er: str, pid: int, failed: bool) -> None:
+    """A package that failed verification keeps no bytes at all (it is not read). An admitted one keeps MANIFEST.json and
+    MANIFEST.sig, and if it was awaiting approval it is rejected, so it cannot publish a file that is gone."""
+    package = b""
+    if not failed:
+        package = _manifest_only(bytes(conn.execute("SELECT package FROM package_import WHERE id = %s",
+                                                    (pid,)).fetchone()[0]))
+    conn.execute("UPDATE package_import SET package = %s, findings = '[]'::jsonb, diff = NULL, erasure = %s, "
+                 "reasons = reasons || %s, decided_by = CASE WHEN status = 'verified' THEN ordered.who ELSE decided_by END, "
+                 "decided_at = CASE WHEN status = 'verified' THEN now() ELSE decided_at END, "
+                 "status = CASE WHEN status = 'verified' THEN 'rejected' ELSE status END "
+                 "FROM (SELECT ordered_by AS who FROM erasure WHERE seq = %s) ordered WHERE id = %s",
+                 (package, seq, Jsonb([f"erased ({er})"]), seq, pid))
 
 
 # Who can still see the rows that the erasure deleted or replaced: a session, a replication slot or a prepared

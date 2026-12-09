@@ -482,24 +482,62 @@ def test_a_verified_package_keeps_its_manifest_and_signature_and_loses_its_files
     assert env.execute("SELECT sha256 FROM erasure_item WHERE kind = 'import'").fetchone()[0] is not None
 
 
-def test_a_package_that_failed_verification_has_its_bytes_cleared_too(run_env, key, tmp_path):
+ARBITRARY = [b"not a tar at all", b"", b"\x1f\x8b" + bytes(40), tar_of({"MANIFEST.json": b"{}", "content/x.md": b"nothing erased"}),
+             b"PK\x05\x06" + bytes(18), bytes(2048), tar_of({"a": b"1"}) + b"tail after the end"]
+
+
+def test_every_failed_package_received_before_a_run_loses_its_bytes_unread(run_env, key, tmp_path, monkeypatch):
+    env = run_env
+    private = signing.load_private(signing.generate(tmp_path / "pkg.key") and tmp_path / "pkg.key")
+    pids = [packages.receive(env, data)["id"] for data in (*ARBITRARY, _tampered(packages.export(env, "kitap", private)))]
+    before = {r[0]: (bytes(r[1]), r[2]) for r in env.execute(
+        "SELECT id, package, manifest IS NULL FROM package_import").fetchall()}
+    assert all(m for _, m in before.values())  # every one failed verification: no manifest
+    import tarfile
+    monkeypatch.setattr(tarfile, "open", lambda *a, **k: (_ for _ in ()).throw(AssertionError("a package was read")))
+    out = erase(env, key, **scope_of(env, POLICY_FILE))  # a run that has nothing to do with these packages
+    monkeypatch.undo()
+    now = {r[0]: (bytes(r[1]), r[2], r[3], r[4]) for r in env.execute(
+        "SELECT id, package, erasure, status, reasons FROM package_import").fetchall()}
+    assert all(v[0] == b"" and v[2] == "rejected" for v in now.values())
+    assert all(v[1] is not None for i, v in now.items() if before[i][0])  # a row that had bytes carries the mark
+    assert out["counts"]["package_import"] == sum(1 for b, _ in before.values() if b)
+    items = {r[0]: r[1] for r in env.execute("SELECT ref, sha256 FROM erasure_item WHERE kind = 'import'").fetchall()}
+    import hashlib
+    assert all(bytes(items[str(i)]) == hashlib.sha256(before[i][0]).digest() for i in pids if before[i][0])  # the hash of the upload stays
+    assert erasure.verify(env, key.public_key())["ok"]
+
+
+def test_a_package_received_after_the_run_is_not_touched_and_the_next_run_clears_it(run_env, key):
+    env = run_env
+    readable = ARBITRARY[3]  # received after an erasure, a package that cannot be read is not stored at all (S2)
+    first = packages.receive(env, readable)["id"]
+    erase(env, key, **scope_of(env))
+    later = packages.receive(env, readable)["id"]
+    now = {r[0]: (bytes(r[1]), r[2]) for r in env.execute("SELECT id, package, erasure FROM package_import").fetchall()}
+    assert now[first][0] == b"" and now[later] == (readable, None)
+    erase(env, key, **scope_of(env, POLICY_FILE))  # any later run takes it too
+    assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (later,)).fetchone()[0]) == b""
+
+
+def test_an_admitted_package_that_does_not_list_the_erased_file_is_left_alone(run_env, key, tmp_path):
     env = run_env
     info = signing.generate(tmp_path / "pkg.key")
     private = signing.load_private(tmp_path / "pkg.key")
-    broken = packages.receive(env, _tampered(packages.export(env, "kitap", private)))
-    unrelated = packages.receive(env, b"not a tar at all")
-    other = packages.receive(env, tar_of({"MANIFEST.json": b"{}", "content/x.md": b"nothing erased in here"}))
-    assert info and broken["status"] == other["status"] == "rejected"
-    kept = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
-    assert all(kept[i] for i in (broken["id"], unrelated["id"], other["id"]))
-    out = erase(env, key, **scope_of(env))
-    now = {r[0]: (bytes(r[1]), r[2]) for r in env.execute("SELECT id, package, erasure FROM package_import").fetchall()}
-    assert now[broken["id"]][0] == b"" and now[broken["id"]][1] is not None
-    assert now[unrelated["id"]][0] == b"" and now[unrelated["id"]][1] is not None  # unreadable: cleared, fail closed
-    assert now[other["id"]] == (kept[other["id"]], None)  # a readable package without erased bytes is left alone
-    assert out["counts"]["package_import"] == 2
-    assert env.execute("SELECT kind, count(*) FROM erasure_item GROUP BY 1 ORDER BY 1").fetchall() == [
-        ("digest", 1), ("import", 2)]
+    packages.trust(env, open(info["public_key"], "rb").read(), expected_fingerprint=info["fingerprint"], name="A",
+                   by="user:admin")
+    admitted = packages.receive(env, packages.export(env, "kitap", private))
+    assert admitted["status"] == "verified"
+    src = tmp_path / "fremd"
+    src.mkdir()
+    (src / "f.md").write_text("ein ganz anderer Text\n")
+    catalog.publish(env, book="fremd", title="fremd", files=read_source(licensed(src)), policy=LOCAL,
+                    profile=profiles.spec("chunked"))
+    authz.grant(env, "book:fremd", "curate", BY)
+    kept = bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (admitted["id"],)).fetchone()[0])
+    erase(env, key, files=[f"fremd/f.md@{content_id(env, 'fremd')}"])
+    assert env.execute("SELECT status, erasure, package = %s FROM package_import WHERE id = %s",
+                       (kept, admitted["id"])).fetchone() == ("verified", None, True)
 
 
 # --- skills and kept feedback --------------------------------------------------------------------------------------
@@ -666,39 +704,6 @@ def test_the_external_copy_holds_every_record_once_in_chain_order_whenever_it_is
         erasure.sync_external(env, external)
 
 
-def test_a_failed_package_that_hides_the_file_after_the_end_of_the_archive_or_in_a_tar_inside_one_is_cleared(run_env,
-                                                                                                          key):
-    env = run_env
-    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
-                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
-    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
-    shapes = [tar_of(keep) + b"x" * 512 + data,                    # after the end of the archive
-              tar_of({**keep, "inner.tar": tar_of({"a.md": data})}),  # a tar inside a member: not the file itself
-              tar_of({**keep, "stuffed.bin": b"head" + data + b"tail"}),  # inside a larger member
-              tar_of(keep)]                                        # nothing erased: stays
-    pids = [packages.receive(env, shape)["id"] for shape in shapes]
-    erase(env, key, **scope_of(env))
-    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
-    assert [now[i] == b"" for i in pids] == [True, True, True, False]
-    assert all(data not in v for v in now.values())
-
-
-def test_a_short_erased_file_hidden_in_a_larger_member_of_a_failed_package_is_cleared_too(run_env, key, tmp_path):
-    env = run_env
-    src = tmp_path / "kurz"
-    src.mkdir()
-    (src / "kurz.md").write_text("Zq9")  # 3 bytes
-    catalog.publish(env, book="kurz", title="kurz", files=read_source(licensed(src)), policy=LOCAL,
-                    profile=profiles.spec("chunked"))
-    authz.grant(env, "book:kurz", "curate", BY)
-    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
-    pids = [packages.receive(env, tar_of({**keep, "stuffed.bin": b"head" + b"Zq9" + b"tail"}))["id"],
-            packages.receive(env, tar_of({**keep, "stuffed.bin": b"nothing that matches"}))["id"]]
-    erase(env, key, files=[f"kurz/kurz.md@{content_id(env, 'kurz')}"])
-    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
-    assert [now[i] == b"" for i in pids] == [True, False]
-
-
 # --- the second run needs the right too, and every name of a file in a package -------------------------------------
 
 def test_the_same_plan_run_again_by_a_person_without_curate_is_refused(run_env, key):
@@ -722,21 +727,6 @@ def test_an_answer_named_on_its_own_is_idempotent_too(run_env, key, fake):
     first = erase(run_env, key, plan=plan, answers=[aid])
     again = erase(run_env, key, plan=plan, answers=[aid])
     assert first["changed"] and not again["changed"] and again["erasure"] == first["erasure"]
-
-
-def test_a_failed_package_that_holds_the_file_under_any_member_name_is_cleared(run_env, key, tmp_path):
-    env = run_env
-    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
-                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
-    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
-    named = {"leak.txt": data, **keep}
-    pids = []
-    for members in (named, {"./content/x.md": data, **keep}, {"content/deep/er.md": data, **keep}, keep):
-        pids.append(packages.receive(env, tar_of(members))["id"])
-    erase(env, key, **scope_of(env))
-    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
-    assert [now[i] == b"" for i in pids] == [True, True, True, False]
-    assert all(data not in v for v in now.values())
 
 
 # --- the external copy: two writers, a short write, a failed write ---------------------------------------------------
@@ -857,32 +847,6 @@ def test_a_plan_digest_that_was_run_for_one_scope_is_not_accepted_for_another(ru
     assert not erase(env, key, plan=plan, **scope_of(env, RUNBOOK))["changed"]  # the same scope, in another order too
 
 
-def sparse_tar(name: str, real_size: int) -> bytes:
-    """A small archive whose one member claims `real_size` bytes (a sparse file): opening it would allocate that much."""
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
-        info = tarfile.TarInfo("GNUSparseFile.0/" + name)
-        block = b"0\n".ljust(512, b"\0")
-        info.size = len(block)
-        info.pax_headers = {"GNU.sparse.major": "1", "GNU.sparse.minor": "0", "GNU.sparse.name": name,
-                            "GNU.sparse.realsize": str(real_size)}
-        tar.addfile(info, io.BytesIO(block))
-    return out.getvalue()
-
-
-def test_a_failed_package_with_a_huge_claimed_member_is_cleared_without_opening_it(run_env, key, monkeypatch):
-    env = run_env
-    pid = packages.receive(env, sparse_tar("big.bin", 300 * 1024 * 1024))["id"]
-    other = packages.receive(env, tar_of({"MANIFEST.json": b"{}", "unrelated.txt": b"small"}))["id"]
-    reads = []
-    real = tarfile.ExFileObject.read
-    monkeypatch.setattr(tarfile.ExFileObject, "read", lambda self, *a: (reads.append(a), real(self, *a))[1])
-    erase(env, key, **scope_of(env))
-    assert not any(a == () or (a and a[0] is None) or (a and a[0] > 1 << 20) for a in reads)  # never read whole
-    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
-    assert now[pid] == b"" and now[other] != b""
-
-
 def test_an_unrelated_file_is_not_taken_for_a_copy_and_not_changed(run_env, key, tmp_path):
     erase(run_env, key, **scope_of(run_env))
     chain_line = erasure.record_line(run_env, run_env.execute("SELECT id FROM erasure").fetchone()[0])
@@ -960,21 +924,6 @@ def test_a_link_a_folder_or_a_file_that_others_can_read_is_never_written_or_cut(
         erasure.sync_external(env, fifo)
 
 
-def test_a_failed_package_with_a_broken_pax_header_is_cleared_and_the_erasure_goes_on(run_env, key):
-    env = run_env
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
-        info = tarfile.TarInfo("x.bin")
-        info.size = 4
-        info.pax_headers = {"GNU.sparse.map": "x,y", "GNU.sparse.size": "10", "GNU.sparse.major": "0",
-                            "GNU.sparse.minor": "1"}  # a sparse map that is not numbers: the reader raises ValueError
-        tar.addfile(info, io.BytesIO(b"abcd"))
-    pid = env.execute("INSERT INTO package_import (status, package, reasons) VALUES ('rejected', %s, '[]') RETURNING id",
-                      (out.getvalue(),)).fetchone()[0]  # `receive` itself raises on this archive (not part of this change)
-    assert erase(env, key, **scope_of(env))["changed"]
-    assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (pid,)).fetchone()[0]) == b""
-
-
 def test_the_hash_of_an_erased_package_in_the_record_is_the_hash_of_its_bytes(run_env, key, tmp_path):
     import hashlib
     env = run_env
@@ -987,30 +936,6 @@ def test_the_hash_of_an_erased_package_in_the_record_is_the_hash_of_its_bytes(ru
     erase(env, key, **scope_of(env))
     (recorded,) = env.execute("SELECT sha256 FROM erasure_item WHERE kind = 'import' AND ref = %s", (str(pid),)).fetchone()
     assert bytes(recorded) == hashlib.sha256(package).digest()
-
-
-@pytest.mark.parametrize("name, wrap", [
-    ("gzip", lambda b: __import__("gzip").compress(b)), ("bzip2", lambda b: __import__("bz2").compress(b)),
-    ("xz", lambda b: __import__("lzma").compress(b)), ("zlib", lambda b: __import__("zlib").compress(b)),
-    ("zip", lambda b: _zip(b)), ("tar", lambda b: tar_of({"a.md": b}))])
-def test_a_failed_package_with_the_file_inside_a_compressed_or_nested_archive_is_cleared(run_env, key, name, wrap):
-    env = run_env
-    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
-                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
-    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
-    pid = packages.receive(env, tar_of({**keep, f"inner.{name}": wrap(data)}))["id"]
-    other = packages.receive(env, tar_of({**keep, "picture.bin": b"\x89PNG plain bytes"}))["id"]
-    erase(env, key, **scope_of(env))
-    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
-    assert now[pid] == b"" and now[other] != b""
-
-
-def _zip(data: bytes) -> bytes:
-    import zipfile
-    out = io.BytesIO()
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("a.md", data)
-    return out.getvalue()
 
 
 # --- a role that cannot see the other sessions cannot say ok ------------------------------------------------------------
@@ -1186,84 +1111,3 @@ def test_a_snapshot_that_ends_during_the_catalog_rewrite_still_blocks_the_ok(twi
     out = erase(env, key, digests=[digest_of(env, "kisa-a", "kurz.md")])
     assert out["changed"] and out["vacuum"].startswith("blocked"), out["vacuum"]
 
-
-@pytest.mark.parametrize("window_bits", [9, 10, 12, 15])
-def test_a_zlib_stream_of_any_window_size_inside_a_failed_package_is_cleared(run_env, key, window_bits):
-    import zlib
-    env = run_env
-    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
-                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
-    packed = zlib.compressobj(wbits=window_bits)
-    stream = packed.compress(data) + packed.flush()
-    assert stream[0] & 0x0F == 8
-    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
-    pid = packages.receive(env, tar_of({**keep, "inner.z": stream}))["id"]
-    erase(env, key, **scope_of(env))
-    assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (pid,)).fetchone()[0]) == b""
-
-
-def test_a_member_of_an_unknown_type_that_carries_the_file_gzipped_clears_the_failed_package(run_env, key):
-    import gzip
-    env = run_env
-    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
-                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
-    packed = gzip.compress(data)
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-        for name, kind, payload in (("MANIFEST.json", tarfile.REGTYPE, b"{}"), ("odd.bin", b"Z", packed)):
-            info = tarfile.TarInfo(name)
-            info.size, info.type = len(payload), kind
-            tar.addfile(info, io.BytesIO(payload))
-    pid = env.execute("INSERT INTO package_import (status, package, reasons) VALUES ('rejected', %s, '[]') RETURNING id",
-                      (out.getvalue(),)).fetchone()[0]
-    keep = packages.receive(env, tar_of({"MANIFEST.json": b"{}", "unrelated.txt": b"small"}))["id"]
-    erase(env, key, **scope_of(env))
-    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
-    assert now[pid] == b"" and now[keep] != b""
-
-
-def v7_tar(members: dict[str, bytes]) -> bytes:
-    """A tar in the old V7 format: no `ustar` marker anywhere."""
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT) as tar:
-        for name, payload in members.items():
-            info = tarfile.TarInfo(name)
-            info.size = len(payload)
-            tar.addfile(info, io.BytesIO(payload))
-    raw = bytearray(out.getvalue())
-    for at in range(0, len(raw) - 512, 512):
-        if raw[at + 257:at + 265] and any(raw[at:at + 100]):  # a header block: blank magic and version, redo the checksum
-            raw[at + 257:at + 265] = bytes(8)
-            raw[at + 148:at + 156] = b" " * 8
-            raw[at + 148:at + 156] = b"%06o\0 " % sum(raw[at:at + 512])
-            break
-    return bytes(raw)
-
-
-def test_a_v7_tar_inside_a_member_of_a_failed_package_clears_it(run_env, key):
-    import gzip
-    env = run_env
-    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
-                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
-    inner = v7_tar({"a.gz": gzip.compress(data)})
-    assert inner[257:262] != b"ustar" and data not in inner and not inner.startswith(b"\x1f\x8b")
-    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
-    pid = packages.receive(env, tar_of({**keep, "inner.bin": inner}))["id"]
-    other = packages.receive(env, tar_of({**keep, "plain.bin": b"\x00" * 600 + b"not a header"}))["id"]
-    erase(env, key, **scope_of(env))
-    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
-    assert now[pid] == b"" and now[other] != b""
-
-
-def test_a_zip_with_a_prefix_inside_a_member_of_a_failed_package_clears_it(run_env, key):
-    env = run_env
-    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
-                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
-    inner = b"#!/bin/sh\nexit 0\n" + _zip(data)  # a self-extracting form: valid zip, no signature at the start
-    assert not inner.startswith(b"PK") and data not in inner
-    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
-    pid = packages.receive(env, tar_of({**keep, "inner.sfx": inner}))["id"]
-    other = packages.receive(env, tar_of({**keep, "plain.bin": b"just some bytes"}))["id"]
-    erase(env, key, **scope_of(env))
-    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
-    assert now[pid] == b"" and now[other] != b""
