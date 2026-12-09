@@ -656,8 +656,10 @@ def _vacuum(conn, counts: dict, record_id: str | None) -> str:
         for table in tables:
             if conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None:
                 conn.execute(f"VACUUM (FULL) {table}")
-        stats_done = _statistics(conn, tables)
-        holders = max(holders, conn.execute(_HOLDERS, (xid,)).fetchone()[0] if int(xid) > 2 else 0)
+        stats_done, stats_xid = _statistics(conn, tables)
+        # the old rows of the statistics die in the transaction of `_statistics`: a snapshot that is not newer than
+        # it can still see them, even if it was opened after the erasure committed
+        holders = max(holders, conn.execute(_HOLDERS, (stats_xid or xid,)).fetchone()[0])
     except psycopg.Error as exc:
         return f"failed ({type(exc).__name__}): run VACUUM (FULL) by hand on {', '.join(tables)}"
     if holders:
@@ -675,20 +677,34 @@ def _vacuum(conn, counts: dict, record_id: str | None) -> str:
     return "ok"
 
 
-def _statistics(conn, tables: list[str]) -> bool:
-    """ANALYZE the changed tables, then rewrite the statistics catalogs so that the old rows (the old values) are gone
-    from their files. False when the role may not rewrite a catalog (not a superuser): ANALYZE alone leaves the old
-    row versions in `pg_statistic`."""
+def _statistics(conn, tables: list[str]) -> tuple[bool, str | None]:
+    """Rebuild the planner statistics of the changed tables (and of their indexes), which hold values of the erased text.
+    As a superuser: in one transaction the old statistics are cleared, so that a table that is now empty (ANALYZE keeps
+    the old statistics of an empty table) and a column that ANALYZE does not visit keep nothing, and the tables are
+    ANALYZEd; then `pg_statistic` (and `pg_statistic_ext_data` when extended statistics exist) is rewritten by
+    `VACUUM (FULL)`. Returns (done, the transaction id of the clearing transaction). (False, None) when the role may not
+    change a catalog: ANALYZE alone leaves the old row versions in `pg_statistic`, so it is run for the planner only."""
     present = [t for t in tables if conn.execute("SELECT to_regclass(%s)", (t,)).fetchone()[0] is not None]
-    for table in present:
-        conn.execute(f"ANALYZE {table}")
     if not conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
-        return False
+        for table in present:
+            conn.execute(f"ANALYZE {table}")
+        return False, None
+    with conn.transaction():
+        conn.execute("DELETE FROM pg_statistic WHERE starelid = ANY(%(r)s::regclass[]) OR starelid IN (SELECT indexrelid "
+                     "FROM pg_index WHERE indrelid = ANY(%(r)s::regclass[]))", {"r": present})
+        extended = conn.execute("SELECT EXISTS (SELECT 1 FROM pg_statistic_ext e WHERE e.stxrelid = ANY(%s::regclass[]))",
+                                (present,)).fetchone()[0]
+        if extended:
+            conn.execute("UPDATE pg_statistic_ext_data SET stxdndistinct = NULL, stxddependencies = NULL, stxdmcv = NULL, "
+                         "stxdexpr = NULL WHERE stxoid IN (SELECT oid FROM pg_statistic_ext WHERE stxrelid = "
+                         "ANY(%s::regclass[]))", (present,))
+        for table in present:
+            conn.execute(f"ANALYZE {table}")
+        xid = conn.execute("SELECT pg_current_xact_id()::xid::text").fetchone()[0]
     conn.execute("VACUUM (FULL) pg_statistic")
-    if conn.execute("SELECT EXISTS (SELECT 1 FROM pg_statistic_ext e WHERE e.stxrelid = ANY(%s::regclass[]))",
-                    (present,)).fetchone()[0]:
+    if extended:
         conn.execute("VACUUM (FULL) pg_statistic_ext_data")
-    return True
+    return True, xid
 
 
 def _sees_sessions(conn) -> bool:

@@ -189,7 +189,8 @@ def statistics_residue(conn, needle=NEEDLE) -> dict[str, int]:
                                                            "stxdexpr::text")]
     for table, column in sources:
         expr = column if "::" in column else f"{column}::text"
-        count = conn.execute(f"SELECT count(*) FROM {table} WHERE {expr} ILIKE '%%' || %s || '%%'", (needle,)).fetchone()[0]
+        count = conn.execute(f"SELECT count(*) FROM {table} WHERE {expr} ILIKE '%%' || %s || '%%' OR {expr} ILIKE '%%' || "
+                             "encode(convert_to(%s, 'UTF8'), 'hex') || '%%'", (needle, needle)).fetchone()[0]
         if count:
             found[f"{table}.{column}"] = count
     return found
@@ -1111,7 +1112,7 @@ def test_extended_statistics_of_a_changed_table_are_rebuilt_too(twice, key):
 
 def test_a_role_that_cannot_rewrite_the_statistics_does_not_get_vacuum_ok(twice, key, monkeypatch):
     env = twice
-    monkeypatch.setattr(erasure, "_statistics", lambda conn, tables: False)
+    monkeypatch.setattr(erasure, "_statistics", lambda conn, tables: (False, None))
     out = erase(env, key, digests=[digest_of(env, "kisa-a", "kurz.md")])
     assert out["changed"] and out["vacuum"].startswith("unverified") and "pg_statistic" in out["vacuum"]
     monkeypatch.undo()
@@ -1129,9 +1130,40 @@ def test_the_statistics_step_is_refused_for_a_role_that_is_not_a_superuser(twice
     try:
         env.execute("SET ROLE kut_plain_t")
         try:
-            assert erasure._statistics(env, []) is False
+            assert erasure._statistics(env, []) == (False, None)
         finally:
             env.execute("RESET ROLE")
     finally:
         env.execute("DROP OWNED BY kut_plain_t")
         env.execute("DROP ROLE kut_plain_t")
+
+
+def test_the_statistics_of_a_table_that_the_erasure_empties_are_cleared_too(db, key, tmp_path):
+    env = db
+    src = tmp_path / "leer"
+    src.mkdir()
+    (src / "a.md").write_text(f"{NEEDLE} sakininin kisisel verisi bir\n")
+    (src / "b.md").write_text(f"{NEEDLE} sakininin kisisel verisi iki\n")
+    catalog.publish(env, book="leer", title="leer", files=read_source(licensed(src)), policy=POLICY,
+                    profile=profiles.spec("chunked"))
+    authz.grant(env, "book:leer", "curate", BY)
+    env.execute("ANALYZE blob")
+    assert statistics_residue(env)  # the histogram of blob.data holds the bytes (hex, as bytea shows them)
+    out = erase(env, key, versions=[f"leer@{content_id(env, 'leer')}"])
+    assert env.execute("SELECT count(*) FROM blob").fetchone()[0] == 0  # the table is empty: ANALYZE alone keeps its stats
+    assert out["vacuum"] == "ok", out["vacuum"]
+    assert statistics_residue(env) == {}, statistics_residue(env)
+
+
+def test_a_snapshot_opened_between_the_erasure_and_the_statistics_blocks_the_ok(twice, conn2, key, monkeypatch):
+    env = twice
+    real = erasure._statistics
+
+    def late(conn, tables):  # a session that starts after the erasure committed and before the statistics are rebuilt
+        conn2.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        conn2.execute("SELECT 1")
+        return real(conn, tables)
+    monkeypatch.setattr(erasure, "_statistics", late)
+    out = erase(env, key, digests=[digest_of(env, "kisa-a", "kurz.md")])
+    assert out["changed"] and out["vacuum"].startswith("blocked"), out["vacuum"]
+    conn2.execute("COMMIT")
