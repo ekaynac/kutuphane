@@ -19,6 +19,7 @@ from kutuphane import db as dbmod
 from kutuphane.gate import Actor
 from kutuphane.source import read_source
 from test_answers import fake  # noqa: F401 (a fixture)
+from test_curation_db import APP, db, run  # noqa: F401 (db is a fixture: the app role and its grants)
 from test_erasure import CURATOR, POLICY, digest_of, new_key, owner, tables_state, tar_of  # noqa: F401
 from test_erasure import _scripts, FEEDBACK_TABLE, chain, key, owner_cli  # noqa: F401 (key, owner_cli: fixtures)
 from test_erasure_readers import POLICY_FILE, QUESTION, RUNBOOK, add_vectors, blocked_while_locked, content_id, passage
@@ -175,7 +176,30 @@ def residue(conn, needle=NEEDLE) -> dict[str, int]:
                              {"n": needle}).fetchone()[0]
         if count:
             found[f"{table}.{column}"] = count
+    return {**found, **statistics_residue(conn, needle)}
+
+
+def statistics_residue(conn, needle=NEEDLE) -> dict[str, int]:
+    """The planner statistics that hold the needle: every value array of `pg_statistic` and of the extended statistics,
+    read as text (the test role is the owner), and `pg_stats` as the app role sees it."""
+    found = {}
+    sources = [("pg_statistic", f"stavalues{i}") for i in range(1, 6)]
+    if conn.execute("SELECT to_regclass('pg_statistic_ext_data')").fetchone()[0]:
+        sources += [("pg_statistic_ext_data", c) for c in ("stxdmcv::text", "stxdndistinct::text", "stxddependencies::text",
+                                                           "stxdexpr::text")]
+    for table, column in sources:
+        expr = column if "::" in column else f"{column}::text"
+        count = conn.execute(f"SELECT count(*) FROM {table} WHERE {expr} ILIKE '%%' || %s || '%%'", (needle,)).fetchone()[0]
+        if count:
+            found[f"{table}.{column}"] = count
     return found
+
+
+def stats_seen_by_app(conn, needle=NEEDLE) -> int:
+    """How many `pg_stats` rows of `chunk` show the needle in a most common value or element to the app role."""
+    return run(conn, "SELECT count(*) FROM pg_stats WHERE tablename = 'chunk' AND (most_common_vals::text ILIKE "
+                     "'%%' || %s || '%%' OR most_common_elems::text ILIKE '%%' || %s || '%%')",
+               (needle, needle), role=APP)[0]
 
 
 def dump_text(conn) -> str:
@@ -1047,3 +1071,67 @@ def test_a_changed_type_in_a_copy_is_a_change(run_env, key, tmp_path):
         external.write_text(json.dumps(changed) + "\n")
         with pytest.raises(ValueError, match="as the database holds them"):
             erasure.sync_external(env, external)
+
+
+# --- the planner statistics hold values of the erased text (the tester's reproduction) --------------------------------
+
+@pytest.fixture
+def twice(db, tmp_path):
+    """The same short file in two books, so that its text is a most common value; ANALYZEd; the app role exists."""
+    src = tmp_path / "kisa"
+    src.mkdir()
+    (src / "kurz.md").write_text(f"{NEEDLE} sakininin kisisel verisi\n")
+    for book in ("kisa-a", "kisa-b"):
+        catalog.publish(db, book=book, title=book, files=read_source(licensed(src)), policy=POLICY,
+                        profile=profiles.spec("chunked"))
+        authz.grant(db, f"book:{book}", "curate", BY)
+    db.execute("ANALYZE chunk")
+    return db
+
+
+def test_the_planner_statistics_do_not_keep_the_erased_text(twice, key):
+    env = twice
+    assert stats_seen_by_app(env) >= 1 and statistics_residue(env)  # the tester's finding: visible before the run
+    out = erase(env, key, digests=[digest_of(env, "kisa-a", "kurz.md")])
+    assert out["vacuum"] == "ok", out["vacuum"]
+    assert stats_seen_by_app(env) == 0
+    assert statistics_residue(env) == {}, statistics_residue(env)
+    assert residue(env) == {}
+
+
+def test_extended_statistics_of_a_changed_table_are_rebuilt_too(twice, key):
+    env = twice
+    env.execute("CREATE STATISTICS chunk_ext_t (mcv) ON book, path FROM chunk")
+    env.execute("ANALYZE chunk")
+    env.execute("UPDATE chunk SET text = text")  # no-op for content; the extended statistics exist and are analysed
+    erase(env, key, digests=[digest_of(env, "kisa-a", "kurz.md")])
+    assert statistics_residue(env) == {}
+    assert env.execute("SELECT count(*) FROM pg_statistic_ext_data").fetchone()[0] >= 1  # still there, rebuilt
+
+
+def test_a_role_that_cannot_rewrite_the_statistics_does_not_get_vacuum_ok(twice, key, monkeypatch):
+    env = twice
+    monkeypatch.setattr(erasure, "_statistics", lambda conn, tables: False)
+    out = erase(env, key, digests=[digest_of(env, "kisa-a", "kurz.md")])
+    assert out["changed"] and out["vacuum"].startswith("unverified") and "pg_statistic" in out["vacuum"]
+    monkeypatch.undo()
+    plan = env.execute("SELECT summary->>'plan' FROM erasure").fetchone()[0]
+    again = erasure.run(env, key, by=BY, plan_digest=plan, basis="kvkk_m7", request_ref="TICKET-1",
+                        digests=[digest_of(env, "kisa-a", "kurz.md")])
+    assert again["vacuum"] == "ok" and statistics_residue(env) == {}
+
+
+def test_the_statistics_step_is_refused_for_a_role_that_is_not_a_superuser(twice):
+    env = twice
+    env.execute("DROP ROLE IF EXISTS kut_plain_t")
+    env.execute("CREATE ROLE kut_plain_t NOLOGIN")
+    env.execute("GRANT ALL ON ALL TABLES IN SCHEMA public TO kut_plain_t")
+    try:
+        env.execute("SET ROLE kut_plain_t")
+        try:
+            assert erasure._statistics(env, []) is False
+        finally:
+            env.execute("RESET ROLE")
+    finally:
+        env.execute("DROP OWNED BY kut_plain_t")
+        env.execute("DROP ROLE kut_plain_t")

@@ -1238,7 +1238,16 @@ A plain `VACUUM` is not enough: it frees the rows for reuse and leaves their byt
 the table and its indexes anew, locks the table while it runs, and needs free disk for a copy. Plan the run for a quiet
 hour. `run` waits for a transaction that has the table open.
 
-`vacuum: ok` is printed only when no other session, replication slot or prepared transaction holds a snapshot from
+**The planner statistics.** `VACUUM (FULL)` does not touch them, and they can hold values of the erased text: the view
+`pg_stats` (`most_common_vals` of `chunk.text`, `most_common_elems` of `chunk.tsv`) shows them to every role that may
+read the table, and the catalog `pg_statistic` keeps them in its own file. So after the vacuum, `run` runs `ANALYZE` on
+each changed table (a short lock that does not block reads), then `VACUUM (FULL) pg_statistic`, and also
+`pg_statistic_ext_data` when a changed table has extended statistics (`CREATE STATISTICS`). A catalog can be rewritten
+only by a superuser: with any other role `run` prints `vacuum: unverified` (exit 1); run the same command with the owner
+role. The rewrite locks the statistics of the whole database for a moment: the planner reads them when it plans a
+query, so queries that start in that moment wait.
+
+`vacuum: ok` is printed only when the statistics step ran and no other session, replication slot or prepared transaction holds a snapshot from
 before the erasure: such a snapshot keeps the old row versions, and their bytes, in the files whatever the vacuum does.
 If one does, the output says `vacuum: blocked` and exits 1: end that session (or wait for it), then run the same
 command again (it runs the vacuum again and changes nothing else). A database role that is not a superuser and not a
@@ -1248,7 +1257,8 @@ the same command again, or run `VACUUM (FULL)` by hand on the tables that it nam
 
 **Check the physical result by hand (not part of the tests).** On a scratch copy: run the erasure, `CHECKPOINT`, then
 search the data directory for a distinctive string of the erased content (`grep -rl <string> $PGDATA`). Only the
-write-ahead log (`pg_wal`) may still hold it. A tested run on PostgreSQL 17 found nothing else.
+write-ahead log (`pg_wal`) may still hold it. A tested run on PostgreSQL 17 (a short file in two books, `ANALYZE`,
+erase) found nothing else; before the statistics step, `pg_statistic` held the text.
 
 **What it cannot reach:** backups and dumps (they keep the content; a restore brings it back); the write-ahead log and
 its archives, until the segments are recycled; packages and journal or decision exports that were sent out

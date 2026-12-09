@@ -637,8 +637,12 @@ SELECT count(*) FROM (
 def _vacuum(conn, counts: dict, record_id: str | None) -> str:
     """VACUUM (FULL) of the tables that the run changed, outside any transaction: a plain VACUUM frees the dead rows
     for reuse but leaves their bytes in the file (tried on PostgreSQL 17); FULL writes the table and its indexes anew.
-    It locks the table while it runs. 'ok' only when no older snapshot held the old row versions before or after it;
-    else 'blocked …' (the bytes stay until those end: run the command again). Else why it did not run."""
+    It locks the table while it runs. Then the planner statistics are rebuilt: they hold values of the erased text
+    (`pg_stats.most_common_vals`, `most_common_elems`) and `VACUUM FULL` does not touch them. Each changed table is
+    ANALYZEd, and `pg_statistic` (and `pg_statistic_ext_data` when a table has extended statistics) gets a
+    `VACUUM (FULL)`, which only a superuser may run on a catalog. 'ok' only when no older snapshot held the old row
+    versions before or after it and the statistics step ran; else 'blocked …' (the bytes stay until those end: run the
+    command again), 'unverified …' or why it did not run."""
     if record_id is None:  # this command erased nothing, so it has no snapshot to compare with and no table to vacuum
         return ("not run: this command erased nothing, so it did not vacuum or check anything; run the command of the "
                 "earlier erasure again to vacuum and check its tables")
@@ -652,17 +656,39 @@ def _vacuum(conn, counts: dict, record_id: str | None) -> str:
         for table in tables:
             if conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None:
                 conn.execute(f"VACUUM (FULL) {table}")
+        stats_done = _statistics(conn, tables)
         holders = max(holders, conn.execute(_HOLDERS, (xid,)).fetchone()[0] if int(xid) > 2 else 0)
     except psycopg.Error as exc:
         return f"failed ({type(exc).__name__}): run VACUUM (FULL) by hand on {', '.join(tables)}"
     if holders:
         return (f"blocked: {holders} other session(s), slot(s) or prepared transaction(s) hold a snapshot from before "
                 "the erasure, so the old bytes stay in the files until they end; run the same command again then")
+    if not stats_done:
+        return ("unverified: the planner statistics of the changed tables may still hold values of the erased text: "
+                "this database role is not a superuser, so it cannot run VACUUM (FULL) on pg_statistic; run the same "
+                "command with the owner role, or run ANALYZE on " + ", ".join(tables) + " and VACUUM (FULL) "
+                "pg_statistic (and pg_statistic_ext_data) as a superuser")
     if not sees_all:
         return ("unverified: this database role cannot see the snapshots of other sessions (it is not a superuser and "
                 "not a member of pg_read_all_stats), so it cannot tell whether old bytes stay in the files; grant "
                 "pg_read_all_stats to it and run the same command again")
     return "ok"
+
+
+def _statistics(conn, tables: list[str]) -> bool:
+    """ANALYZE the changed tables, then rewrite the statistics catalogs so that the old rows (the old values) are gone
+    from their files. False when the role may not rewrite a catalog (not a superuser): ANALYZE alone leaves the old
+    row versions in `pg_statistic`."""
+    present = [t for t in tables if conn.execute("SELECT to_regclass(%s)", (t,)).fetchone()[0] is not None]
+    for table in present:
+        conn.execute(f"ANALYZE {table}")
+    if not conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
+        return False
+    conn.execute("VACUUM (FULL) pg_statistic")
+    if conn.execute("SELECT EXISTS (SELECT 1 FROM pg_statistic_ext e WHERE e.stxrelid = ANY(%s::regclass[]))",
+                    (present,)).fetchone()[0]:
+        conn.execute("VACUUM (FULL) pg_statistic_ext_data")
+    return True
 
 
 def _sees_sessions(conn) -> bool:
