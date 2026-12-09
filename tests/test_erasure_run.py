@@ -1112,7 +1112,7 @@ def test_extended_statistics_of_a_changed_table_are_rebuilt_too(twice, key):
 
 def test_a_role_that_cannot_rewrite_the_statistics_does_not_get_vacuum_ok(twice, key, monkeypatch):
     env = twice
-    monkeypatch.setattr(erasure, "_statistics", lambda conn, tables: (False, None))
+    monkeypatch.setattr(erasure, "_statistics", lambda conn, tables: (False, None, 0))
     out = erase(env, key, digests=[digest_of(env, "kisa-a", "kurz.md")])
     assert out["changed"] and out["vacuum"].startswith("unverified") and "pg_statistic" in out["vacuum"]
     monkeypatch.undo()
@@ -1130,7 +1130,7 @@ def test_the_statistics_step_is_refused_for_a_role_that_is_not_a_superuser(twice
     try:
         env.execute("SET ROLE kut_plain_t")
         try:
-            assert erasure._statistics(env, []) == (False, None)
+            assert erasure._statistics(env, []) == (False, None, 0)
         finally:
             env.execute("RESET ROLE")
     finally:
@@ -1167,3 +1167,36 @@ def test_a_snapshot_opened_between_the_erasure_and_the_statistics_blocks_the_ok(
     out = erase(env, key, digests=[digest_of(env, "kisa-a", "kurz.md")])
     assert out["changed"] and out["vacuum"].startswith("blocked"), out["vacuum"]
     conn2.execute("COMMIT")
+
+
+def test_a_snapshot_that_ends_during_the_catalog_rewrite_still_blocks_the_ok(twice, conn2, key, monkeypatch):
+    env = twice
+    real, rewrite = erasure._statistics, erasure._rewrite_catalogs
+
+    def early(conn, tables):  # a session whose snapshot is older than the statistics transaction
+        conn2.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        conn2.execute("SELECT 1")
+        return real(conn, tables)
+
+    def ends(conn, extended):  # it ends while the catalogs are rewritten: the last check no longer sees it
+        conn2.execute("COMMIT")
+        rewrite(conn, extended)
+    monkeypatch.setattr(erasure, "_statistics", early)
+    monkeypatch.setattr(erasure, "_rewrite_catalogs", ends)
+    out = erase(env, key, digests=[digest_of(env, "kisa-a", "kurz.md")])
+    assert out["changed"] and out["vacuum"].startswith("blocked"), out["vacuum"]
+
+
+@pytest.mark.parametrize("window_bits", [9, 10, 12, 15])
+def test_a_zlib_stream_of_any_window_size_inside_a_failed_package_is_cleared(run_env, key, window_bits):
+    import zlib
+    env = run_env
+    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
+                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
+    packed = zlib.compressobj(wbits=window_bits)
+    stream = packed.compress(data) + packed.flush()
+    assert stream[0] & 0x0F == 8
+    keep = {"MANIFEST.json": b"{}", "unrelated.txt": b"nothing erased in here"}
+    pid = packages.receive(env, tar_of({**keep, "inner.z": stream}))["id"]
+    erase(env, key, **scope_of(env))
+    assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (pid,)).fetchone()[0]) == b""

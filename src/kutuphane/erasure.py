@@ -576,12 +576,17 @@ def _holds(package: bytes, digests: set[str]) -> bool:
 
 
 # The first bytes of an archive or a compressed stream: gzip, bzip2, xz, zstd, zip, zlib; a tar has `ustar` at 257.
-_CONTAINER_MAGIC = (b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd", b"PK\x03\x04", b"PK\x05\x06",
-                    b"x\x01", b"x\x5e", b"x\x9c", b"x\xda")
+_CONTAINER_MAGIC = (b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd", b"PK\x03\x04", b"PK\x05\x06")
+
+
+def _is_zlib(head: bytes) -> bool:
+    """An RFC 1950 header, for any window size: method 8, a window of 2^(8+CINFO) with CINFO up to 7, and the two header
+    bytes a multiple of 31. It also matches some plain text by chance: the package is then cleared, which is the safe side."""
+    return len(head) >= 2 and head[0] & 0x0F == 8 and head[0] >> 4 <= 7 and (head[0] * 256 + head[1]) % 31 == 0
 
 
 def _is_container(head: bytes) -> bool:
-    return head.startswith(_CONTAINER_MAGIC) or head[257:262] == b"ustar"
+    return head.startswith(_CONTAINER_MAGIC) or head[257:262] == b"ustar" or _is_zlib(head)
 
 
 def _manifest_only(package: bytes) -> bytes:
@@ -656,10 +661,11 @@ def _vacuum(conn, counts: dict, record_id: str | None) -> str:
         for table in tables:
             if conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None:
                 conn.execute(f"VACUUM (FULL) {table}")
-        stats_done, stats_xid = _statistics(conn, tables)
         # the old rows of the statistics die in the transaction of `_statistics`: a snapshot that is not newer than
-        # it can still see them, even if it was opened after the erasure committed
-        holders = max(holders, conn.execute(_HOLDERS, (stats_xid or xid,)).fetchone()[0])
+        # it can still see them, even if it was opened after the erasure committed; it is looked for right after that
+        # transaction (a session may end during the rewrite that follows) and again at the end
+        stats_done, stats_xid, in_between = _statistics(conn, tables)
+        holders = max(holders, in_between, conn.execute(_HOLDERS, (stats_xid or xid,)).fetchone()[0])
     except psycopg.Error as exc:
         return f"failed ({type(exc).__name__}): run VACUUM (FULL) by hand on {', '.join(tables)}"
     if holders:
@@ -677,18 +683,18 @@ def _vacuum(conn, counts: dict, record_id: str | None) -> str:
     return "ok"
 
 
-def _statistics(conn, tables: list[str]) -> tuple[bool, str | None]:
+def _statistics(conn, tables: list[str]) -> tuple[bool, str | None, int]:
     """Rebuild the planner statistics of the changed tables (and of their indexes), which hold values of the erased text.
     As a superuser: in one transaction the old statistics are cleared, so that a table that is now empty (ANALYZE keeps
     the old statistics of an empty table) and a column that ANALYZE does not visit keep nothing, and the tables are
     ANALYZEd; then `pg_statistic` (and `pg_statistic_ext_data` when extended statistics exist) is rewritten by
-    `VACUUM (FULL)`. Returns (done, the transaction id of the clearing transaction). (False, None) when the role may not
-    change a catalog: ANALYZE alone leaves the old row versions in `pg_statistic`, so it is run for the planner only."""
+    `VACUUM (FULL)`. Returns (done, the transaction id of the clearing transaction, the snapshot holders that were found
+    right after it). (False, None, 0) when the role may not change a catalog: ANALYZE alone leaves the old row versions in `pg_statistic`, so it is run for the planner only."""
     present = [t for t in tables if conn.execute("SELECT to_regclass(%s)", (t,)).fetchone()[0] is not None]
     if not conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
         for table in present:
             conn.execute(f"ANALYZE {table}")
-        return False, None
+        return False, None, 0
     with conn.transaction():
         conn.execute("DELETE FROM pg_statistic WHERE starelid = ANY(%(r)s::regclass[]) OR starelid IN (SELECT indexrelid "
                      "FROM pg_index WHERE indrelid = ANY(%(r)s::regclass[]))", {"r": present})
@@ -701,10 +707,15 @@ def _statistics(conn, tables: list[str]) -> tuple[bool, str | None]:
         for table in present:
             conn.execute(f"ANALYZE {table}")
         xid = conn.execute("SELECT pg_current_xact_id()::xid::text").fetchone()[0]
+    holders = conn.execute(_HOLDERS, (xid,)).fetchone()[0]
+    _rewrite_catalogs(conn, extended)
+    return True, xid, holders
+
+
+def _rewrite_catalogs(conn, extended: bool) -> None:
     conn.execute("VACUUM (FULL) pg_statistic")
     if extended:
         conn.execute("VACUUM (FULL) pg_statistic_ext_data")
-    return True, xid
 
 
 def _sees_sessions(conn) -> bool:
