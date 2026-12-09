@@ -558,6 +558,8 @@ def _holds(package: bytes, digests: set[str]) -> bool:
     try:
         with tarfile.open(fileobj=io.BytesIO(package), mode="r:") as tar:
             for member in tar:
+                if not member.isreg() and member.size:  # a type that the reader skips with its data: not inspected
+                    return True
                 if member.isreg():
                     if member.issparse() or member.size > len(package):
                         return True

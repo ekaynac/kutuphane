@@ -1200,3 +1200,23 @@ def test_a_zlib_stream_of_any_window_size_inside_a_failed_package_is_cleared(run
     pid = packages.receive(env, tar_of({**keep, "inner.z": stream}))["id"]
     erase(env, key, **scope_of(env))
     assert bytes(env.execute("SELECT package FROM package_import WHERE id = %s", (pid,)).fetchone()[0]) == b""
+
+
+def test_a_member_of_an_unknown_type_that_carries_the_file_gzipped_clears_the_failed_package(run_env, key):
+    import gzip
+    env = run_env
+    data = bytes(env.execute("SELECT data FROM blob WHERE sha256 = %s",
+                             (digest_of(env, "kitap", RUNBOOK),)).fetchone()[0])
+    packed = gzip.compress(data)
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name, kind, payload in (("MANIFEST.json", tarfile.REGTYPE, b"{}"), ("odd.bin", b"Z", packed)):
+            info = tarfile.TarInfo(name)
+            info.size, info.type = len(payload), kind
+            tar.addfile(info, io.BytesIO(payload))
+    pid = env.execute("INSERT INTO package_import (status, package, reasons) VALUES ('rejected', %s, '[]') RETURNING id",
+                      (out.getvalue(),)).fetchone()[0]
+    keep = packages.receive(env, tar_of({"MANIFEST.json": b"{}", "unrelated.txt": b"small"}))["id"]
+    erase(env, key, **scope_of(env))
+    now = {r[0]: bytes(r[1]) for r in env.execute("SELECT id, package FROM package_import").fetchall()}
+    assert now[pid] == b"" and now[keep] != b""
