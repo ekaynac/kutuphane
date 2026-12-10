@@ -1206,8 +1206,9 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   answer that used the passages (the question of the asker stays), a received package (it keeps `MANIFEST.json` and
   `MANIFEST.sig`, and a package that waited for approval is rejected), the skill front matter and scan findings of an
   erased `SKILL.md`, and the free note of kept runbook feedback. **Every received package that failed verification
-  loses its bytes in every `erase run`, whatever the scope** (the rows and their reasons, hashes and times stay; the
-  record holds the hash of each upload). Such a package has no manifest, so no one can say safely which files it holds:
+  loses its bytes in every `erase run`, whatever the scope** (the rows, their status, hashes and times stay; the
+  original reasons stay and get the marker `erased (er_…)` added; the `findings` and `diff` of the row are cleared,
+  because they can quote content; the record holds the hash of each upload). Such a package has no manifest, so no one can say safely which files it holds:
   a package is an archive that anyone can build in any format (nested, compressed, encoded), and a check that looks for
   an erased file can always be passed by a new format. So `run` does not read these packages at all and clears all of
   them that were received before the run (receiving takes the same lock, so none arrives meanwhile). Packages that were
