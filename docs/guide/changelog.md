@@ -8,6 +8,28 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+## v1.1.0 (2026-12-10)
+
+A minor release for v1.0.2: images `ghcr.io/ekaynac/kutuphane:v1.1.0` and `ghcr.io/ekaynac/kutuphane-models:v1.1.0`. Install and upgrade as [install.md](install.md) shows. It has two additive migrations (055 and 056) and no change to the compose files or `deploy/nginx.conf`. There are no breaking changes.
+
+### New: legal erasure (D89, #271)
+
+- A person with `curate` can now order a legal erasure (KVKK art. 7, GDPR art. 17) with `kutuphane erase plan`, `erase run`, `erase verify` and `erase reapply`. `plan` writes nothing. `run` replaces the bytes of the item with a marker and writes one chained record that carries the signature of the installation key. `verify` checks the chain. `reapply` applies the erasures again after a restore from an older dump. Every reader shows `erased` for an erased item. [SCOPE.md](../../SCOPE.md) v1.2 has one exception to rule C5 for this. The details are in the entries below and in [operations.md](operations.md).
+- **Action (migrations):** migrations 055 and 056 are additive (a new append-only erasure record, nullable `erasure` marker columns, and a check at commit). Run `kutuphane migrate` in the Core image before the start of the new release, and run `deploy/db-roles.sql` again, as [install.md](install.md#upgrade) shows.
+- **Action (before the first erasure):** `erase run` and `erase reapply` need `KUTUPHANE_CURATOR_DSN` and `KUTUPHANE_SIGNING_KEY` (the installation signing key). The vacuum and statistics step needs the database owner role as a superuser; with any other role it prints `vacuum: unverified`. Keep the external JSONL copy of the erasure chain and the signing key outside the database dumps: a restore needs them for `erase reapply`.
+
+### Migration notes for consumers
+
+- Additive only. nöbetçi-mcp, the harness sessions (kutuphane-memory) and InfraMedic need no change. No MCP tool, HTTP route or existing key changes, and the contract snapshot in `tests/contract/` passes.
+- New in results: the key `erased` (in `list_files`, in a `left` entry, in a passage citation, in answers and in the exports); the text `not found: erased (er_…)` (the prefix `not found` is the same); `explain` status `erased`; `since` and `left` show erased notes; exports show `withheld: erased`. A consumer that ignores unknown keys needs no change.
+
+### Upgrade and rollback
+
+- Upgrade as [install.md](install.md#upgrade) shows: back up, get the new version, `kutuphane migrate`, start.
+- **Rollback to v1.0.x after the first erasure is not supported.** An older Core does not know the erasure marks, and a restore of a backup from before an erasure brings the erased data back; use `kutuphane erase reapply` with the external copy on a v1.1.x release. Before the first erasure the rollback steps in [install.md](install.md#rollback) apply.
+
+### Changes in this release
+
 - Added (#271, D89, slice S5): `kutuphane erase reapply --from <external jsonl>` (needs `KUTUPHANE_CURATOR_DSN` and `KUTUPHANE_SIGNING_KEY`) applies the erasures again after a restore from a dump that is older than some of them. It walks the chain of the external copy (links, hashes, signatures of the installation key) and refuses a broken, changed or foreign copy, a copy that ends before the database chain, and a database chain that is not the start of the copy; for each missing record it deletes, redacts and marks as `erase run` does (also the bytes of every received package that failed verification), stores the record as it is (same id, hashes and signature; nothing is signed again), and runs the vacuum and statistics step. It runs in one transaction under the memory write lock and the erasure lock; nothing missing prints `nothing to re-apply`. The new section "Backup and restore" of [operations.md](operations.md#backup-and-restore) gives the rules: keep the external copy outside the database and the dumps, delete dumps older than 30 days, restore in the order dump, migrations, `erase reapply`, `erase verify --external`, before the service takes traffic; what Kütüphane cannot guarantee; and no rollback to a version from before slice S2 after the first erasure. No migration.
 - Consumers (slice S5): no change for nöbetçi-mcp, harness sessions (kutuphane-memory) and InfraMedic: a new owner command only; no MCP tool, HTTP route, result shape or error text changes.
 - Added (#271, D89, slice S4): `kutuphane erase plan` and `erase run` erase notes. `--note <journal>@nt_…` names a note; the erasure takes it whole, with every note that derives from an erased passage or note (a `derived_from` link made at creation, directly or through other notes) and the same text in another journal. A note that only cites stays; the plan lists it in `review`, and its citation shows `erased`. The plan also has `scope_unknown` (notes that stay, have no recorded `derived_from` input and are not `human`) and the count `note_vector`. `run` redacts the text, search index, decision and use flags of each erased note, deletes its vector, keeps its id, links, rights, Standing events and signed acts, and takes the memory write lock first so that the closure is complete. `--by` needs `curate` on every journal that it touches. A signed curator `reason` is not edited (limit, see [operations.md](operations.md#legal-erasure-d89-271)). An erased note leaves through `since` (`left`, with `erased`), and `journal export` and `decisions export` give it `text: null`, `withheld: "erased"` and `erased`. No migration. `erase reapply` and the backup rules come in the next slice.
