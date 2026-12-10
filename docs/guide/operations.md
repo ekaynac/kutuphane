@@ -1330,10 +1330,11 @@ and the list of them must live somewhere that the restore does not touch.
   database lacks, in order, it does what `run` does for the digests, notes, answers and packages that the record
   names (delete, redact, mark; every received package that failed verification loses its bytes, as in `run`) and
   then stores the record as it is: the same id, hashes and signature, nothing is signed again, so the chain after
-  `reapply` equals the original. At the end it runs the vacuum and the statistics step of `run` and prints
+  `reapply` equals the original. At the end it runs the vacuum and the statistics step of `run` on every table that an erasure can change and prints
   `re-applied: er_…`, `counts` and `vacuum: …` (exit 1 when the vacuum is not `ok`: run the same command again).
   If nothing is missing it prints `nothing to re-apply`, changes no row, and runs the vacuum again on every table that an
-  erasure can change (so a vacuum that failed before can be completed by the same command; exit 1 until it is `ok`). It holds the memory write lock and the
+  erasure can change (so a vacuum that failed before can be completed by the same command; exit 1 until it is `ok`).
+  The vacuum always covers all of these tables, also when `reapply` applied only some records. It holds the memory write lock and the
   erasure lock like `run`, and runs in one transaction: it applies all missing records or none. It needs
   `KUTUPHANE_CURATOR_DSN` and `KUTUPHANE_SIGNING_KEY` (the same key that signed the records; restore the key from its
   own backup).

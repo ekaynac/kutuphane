@@ -769,8 +769,8 @@ def reapply(conn, key, external: list[dict]) -> dict:
     chain of the database must be the start of it. Each missing record is stored as it is (same id, hashes and
     signature: nothing is signed again) and its items are applied as `run` applies them: the digests, the notes, the
     answers and the packages it names, and every package that failed verification (it has no manifest). One
-    transaction under the memory write lock and the erasure lock, then the vacuum of `run`. Nothing missing changes
-    no row, and runs the vacuum again (an earlier attempt may have stopped in it). {changed, applied (er_…), counts,
+    transaction under the memory write lock and the erasure lock, then the vacuum of `run`. The vacuum always covers every
+    table that an erasure can change (an earlier attempt may have stopped in it). Nothing missing changes no row. {changed, applied (er_…), counts,
     vacuum}. ValueError: a refusal, nothing changed."""
     if key is None:
         raise ValueError(NO_KEY)
@@ -797,10 +797,10 @@ def reapply(conn, key, external: list[dict]) -> dict:
             for table, n in _reapply_record(conn, made, sealed).items():
                 counts[table] = counts.get(table, 0) + n
             applied.append(sealed["id"])
-    if not applied:  # the command of an earlier attempt may have stopped in its vacuum: run it again, on every table
-        return {"changed": False, "applied": [], "counts": {},
-                "vacuum": _vacuum(conn, {t: 1 for t in TOUCHED}, chain[-1])}
-    return {"changed": True, "applied": applied, "counts": counts, "vacuum": _vacuum(conn, counts, applied[-1])}
+    # Every table that an erasure can change, also when nothing is new: an earlier attempt may have stopped in its vacuum,
+    # after its records were stored, and this attempt may apply other records that touch other tables.
+    vacuum = _vacuum(conn, {t: 1 for t in TOUCHED}, applied[-1] if applied else chain[-1])
+    return {"changed": bool(applied), "applied": applied, "counts": counts, "vacuum": vacuum}
 
 
 def _reapply_record(conn, made: dict, sealed: dict) -> dict:

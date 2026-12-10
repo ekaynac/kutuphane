@@ -176,6 +176,27 @@ def test_a_vacuum_that_failed_is_run_again_by_the_same_command_and_a_failure_in_
     assert not again["changed"] and again["vacuum"] == "ok" and residue(env) == {}
 
 
+def test_the_vacuum_of_a_later_reapply_covers_the_tables_of_an_earlier_one_that_stopped(world, key, tmp_path, monkeypatch):
+    env, before, external = world
+    erase_needle(env, key, external)
+    middle = [json.loads(line) for line in external.read_text().splitlines()]
+    erase_files(env, key, **scope_of(env))  # the second record touches other tables (blob, chunk of one file)
+    erasure.sync_external(env, external)
+    restore(env, before)
+    first = tmp_path / "first.jsonl"
+    write_copy(first, middle)
+    monkeypatch.setattr(erasure, "_rewrite_catalogs", lambda conn, extended: (_ for _ in ()).throw(
+        psycopg.errors.InsufficientPrivilege("no")))
+    assert reapply(env, key, first)["vacuum"].startswith("failed")
+    monkeypatch.undo()
+    seen = []
+    real = erasure._vacuum
+    monkeypatch.setattr(erasure, "_vacuum", lambda conn, counts, rid: seen.append(set(counts)) or real(conn, counts, rid))
+    done = reapply(env, key, external)
+    assert len(done["applied"]) == 1 and done["vacuum"] == "ok"
+    assert seen == [set(erasure.TOUCHED)]  # not only the tables that the new record changed
+
+
 # --- what it refuses -----------------------------------------------------------------------------------------------
 
 def refused(conn, key, path, match):
