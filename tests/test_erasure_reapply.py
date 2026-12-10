@@ -2,6 +2,7 @@
 import json
 from datetime import datetime
 
+import psycopg
 import pytest
 
 from kutuphane import authz, cli, erasure, packages, signing
@@ -123,7 +124,7 @@ def test_reapply_twice_changes_nothing_the_second_time(world, key):
     reapply(env, key, external)
     state = tables_state(env)
     again = reapply(env, key, external)
-    assert again == {"changed": False, "applied": [], "counts": {}, "vacuum": None}
+    assert again == {"changed": False, "applied": [], "counts": {}, "vacuum": "ok"}
     assert tables_state(env) == state and residue(env) == {}
 
 
@@ -143,6 +144,36 @@ def test_a_restore_that_is_newer_than_some_erasures_applies_only_the_missing_one
     assert env.execute("SELECT count(*) FROM chunk WHERE path = %s AND erasure IS NULL", (RUNBOOK,)).fetchone() == (0,)
     assert lines(env) == original and residue(env) == {}
     assert erasure.verify(env, key.public_key(), erasure.external_records(external))["ok"]
+
+
+def test_a_vacuum_that_failed_is_run_again_by_the_same_command_and_a_failure_in_the_middle_changes_nothing(
+        world, key, monkeypatch):
+    env, before, external = world
+    erase_needle(env, key, external)
+    erase_files(env, key, **scope_of(env))
+    erasure.sync_external(env, external)
+    restore(env, before)
+    state, real = tables_state(env), erasure._reapply_record
+    calls = []
+
+    def second_fails(conn, made, sealed):
+        calls.append(sealed["id"])
+        if len(calls) == 2:
+            raise RuntimeError("stopped")
+        return real(conn, made, sealed)
+    monkeypatch.setattr(erasure, "_reapply_record", second_fails)
+    with pytest.raises(RuntimeError):
+        reapply(env, key, external)
+    assert tables_state(env) == state and residue(env)  # all or none: the first record was rolled back too
+    monkeypatch.setattr(erasure, "_reapply_record", real)
+
+    def broken(conn, extended):
+        raise psycopg.errors.InsufficientPrivilege("no")
+    monkeypatch.setattr(erasure, "_rewrite_catalogs", broken)
+    assert reapply(env, key, external)["vacuum"].startswith("failed")
+    monkeypatch.undo()
+    again = reapply(env, key, external)  # the records are in: the vacuum is not forgotten
+    assert not again["changed"] and again["vacuum"] == "ok" and residue(env) == {}
 
 
 # --- what it refuses -----------------------------------------------------------------------------------------------

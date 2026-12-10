@@ -786,11 +786,11 @@ def cmd_erase_reapply(conn, args) -> int:
     except OSError as exc:
         raise ValueError(f"--from: cannot read {args.source}: {exc.strerror}") from None
     out = erasure.reapply(conn, key, listed)
-    if not out["changed"]:
+    if out["changed"]:
+        print("re-applied: " + ", ".join(out["applied"]))
+        print("counts: " + ", ".join(f"{k}={v}" for k, v in sorted(out["counts"].items())))
+    else:
         print("status: nothing to re-apply: the database chain already holds every record of the external copy")
-        return 0
-    print("re-applied: " + ", ".join(out["applied"]))
-    print("counts: " + ", ".join(f"{k}={v}" for k, v in sorted(out["counts"].items())))
     print(f"vacuum: {out['vacuum']}")
     return 0 if out["vacuum"] == "ok" else 1
 

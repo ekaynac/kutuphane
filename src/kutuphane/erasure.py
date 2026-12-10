@@ -770,7 +770,8 @@ def reapply(conn, key, external: list[dict]) -> dict:
     signature: nothing is signed again) and its items are applied as `run` applies them: the digests, the notes, the
     answers and the packages it names, and every package that failed verification (it has no manifest). One
     transaction under the memory write lock and the erasure lock, then the vacuum of `run`. Nothing missing changes
-    nothing. {changed, applied (er_…), counts, vacuum (None: nothing was done)}. ValueError: a refusal, nothing changed."""
+    no row, and runs the vacuum again (an earlier attempt may have stopped in it). {changed, applied (er_…), counts,
+    vacuum}. ValueError: a refusal, nothing changed."""
     if key is None:
         raise ValueError(NO_KEY)
     walked = _chain_of_copy(external, key.public_key())
@@ -794,8 +795,9 @@ def reapply(conn, key, external: list[dict]) -> dict:
             for table, n in _reapply_record(conn, made, sealed).items():
                 counts[table] = counts.get(table, 0) + n
             applied.append(sealed["id"])
-    if not applied:
-        return {"changed": False, "applied": [], "counts": {}, "vacuum": None}
+    if not applied:  # the command of an earlier attempt may have stopped in its vacuum: run it again, on every table
+        return {"changed": False, "applied": [], "counts": {},
+                "vacuum": _vacuum(conn, {t: 1 for t in TOUCHED}, chain[-1]) if chain else None}
     return {"changed": True, "applied": applied, "counts": counts, "vacuum": _vacuum(conn, counts, applied[-1])}
 
 

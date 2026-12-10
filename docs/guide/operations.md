@@ -1317,7 +1317,9 @@ and the list of them must live somewhere that the restore does not touch.
   2. Run the migrations of the release that you run now: `kutuphane migrate` (a no-op when the dump is current). The
      dump may be older than the release, and `erase reapply` needs the erasure tables of this release.
   3. Apply the erasures again, with the owner credential and the installation key:
-     `kutuphane erase reapply --from /safe/place/erasures.jsonl`.
+     `kutuphane erase reapply --from /safe/place/erasures.jsonl`. Always do this step if the installation ever ordered
+     an erasure, also when the restored database shows no erasure record (a dump from before the first erasure has none).
+     If the external copy is not at hand, do not open the service for traffic.
   4. Check: `kutuphane erase verify --external /safe/place/erasures.jsonl`, and only then start the service for
      traffic.
 - **What `reapply` does.** It reads the external copy and walks its chain from the genesis: links, hashes, and the
@@ -1330,7 +1332,8 @@ and the list of them must live somewhere that the restore does not touch.
   then stores the record as it is: the same id, hashes and signature, nothing is signed again, so the chain after
   `reapply` equals the original. At the end it runs the vacuum and the statistics step of `run` and prints
   `re-applied: er_…`, `counts` and `vacuum: …` (exit 1 when the vacuum is not `ok`: run the same command again).
-  If nothing is missing it prints `nothing to re-apply` and changes nothing. It holds the memory write lock and the
+  If nothing is missing it prints `nothing to re-apply`, changes no row, and runs the vacuum again on every table that an
+  erasure can change (so a vacuum that failed before can be completed by the same command; exit 1 until it is `ok`). It holds the memory write lock and the
   erasure lock like `run`, and runs in one transaction: it applies all missing records or none. It needs
   `KUTUPHANE_CURATOR_DSN` and `KUTUPHANE_SIGNING_KEY` (the same key that signed the records; restore the key from its
   own backup).
@@ -1487,9 +1490,10 @@ first, do the same in a scratch project (`-p kutuphane-t-<name>`, other host por
    `( … ) && …`, the shell ignores `set -e` inside the subshell.
 4. Only after `restore ok`, start the rest with the same `-f` and `--profile` options as the install:
    `docker compose up -d`. Check as in [install.md](install.md#upgrade), step 5. Writes after the dump are lost.
-   Embeddings and indexes are in the database, so no `kutuphane index` is needed. If any erasure was ordered
-   (`kutuphane erase verify` shows records), do not start the rest before you have applied the erasures again: do the
-   steps of [Backup and restore](#backup-and-restore) between step 3 and this step.
+   Embeddings and indexes are in the database, so no `kutuphane index` is needed. If an erasure was ever
+   ordered on this installation, do not start the rest before you have applied the erasures again: do the steps of
+   [Backup and restore](#backup-and-restore) between step 3 and this step. Do not judge this from the restored
+   database: a dump from before the first erasure holds no record of it.
 
 The new volume is now your database; keep `pgdata-restored.yaml` in the file list. After you have checked the new
 database, remove the old volume by hand (`docker volume ls`, then `docker volume rm <the old name>`): a project name
