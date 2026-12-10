@@ -1143,8 +1143,8 @@ Withdrawing does not erase. For a legal erasure (KVKK art. 7, GDPR art. 17), rea
 A person can order the erasure of a file, a version, a note or a stored answer. Kütüphane then replaces the content
 with a marker, keeps the ids, hashes, rights, origin and acceptance records, and writes an append-only, signed record
 that holds no erased content. **This version has `erase plan` (read only), `erase run` (erases files, versions, notes,
-stored answers and received packages) and `erase verify`.** `erase reapply` (apply the erasures again after a restore
-from a backup) and the rules for backups come in a later version.
+stored answers and received packages), `erase verify` and `erase reapply` (apply the erasures again after a restore
+from a backup).** The rules for backups are in **Backup and restore** below.
 
 Only the owner credential runs `erase` (`KUTUPHANE_CURATOR_DSN`). There is no MCP tool, HTTP route or curator page for it.
 
@@ -1153,6 +1153,7 @@ export KUTUPHANE_CURATOR_DSN=…
 kutuphane erase plan --by user:ayse --digest <sha256>
 kutuphane erase plan --by user:ayse --file <book>/<path>@<content_id> --note <book>@nt_<hex> --answer <id>
 kutuphane erase verify [--external /safe/place/erasures.jsonl]
+kutuphane erase reapply --from /safe/place/erasures.jsonl     # after a restore; see Backup and restore
 ```
 
 - `--by` is a person (`user:<name>`). `agent:` and `role:` are refused. The person must hold `curate` on **every** book
@@ -1224,7 +1225,7 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
 - **The record:** one `erasure` row, chained and signed with the installation key, with one item per digest, answer
   and package. `--append-to FILE` also writes to a JSONL file (created `0600`, flushed to disk) every record of the
   chain that the file does not hold yet, in chain order, under the erasure lock. Keep that file apart from the
-  backups: a restore from an old backup needs it to apply the erasure again (a later version). If the file could not
+  backups: a restore from an old backup needs it to apply the erasure again (`erase reapply`, see **Backup and restore**). If the file could not
   be written, `run` says so (exit 1); run the same command again to write it. The file is opened once, never through a symbolic link, and must be a regular file of the same user that no one else
   can read. A file that is not the start of the chain (a gap, a duplicate, a foreign id, another
   order, a record that differs from the database), is refused and not changed. The file and its folder are flushed to disk on every call.
@@ -1293,8 +1294,57 @@ a consumer; and the file names, paths and hashes that stay. Disk encryption is t
 disk.
 
 **There is no rollback.** After the first erasure, do not go back to a version of Kütüphane that does not know the
-erasure record (a version from before D89): it serves an empty passage as if it were the text, and `index` embeds it. Do not
-restore a backup from before an erasure without applying the erasure again.
+erasure record (a version from before D89): it serves an empty passage as if it were the text, and `index` embeds it.
+That includes a version from before slice S2 (migration 056), which does not refuse a blob, a passage or a note that
+re-enters after an erasure. Do not restore a backup from before an erasure without applying the erasure again (below).
+
+#### Backup and restore
+
+A backup keeps what was erased after it. A restore brings that content back, so the erasures must be applied again,
+and the list of them must live somewhere that the restore does not touch.
+
+- **Keep the external copy** (`erase run --append-to FILE`) outside the database, outside the backup folder and
+  outside the retention of the dumps: on another disk or host, readable only by the owner, and itself backed up
+  somewhere that does not keep the erased content (the copy holds ids, hashes and counts, never content). Without it
+  a restore cannot be corrected. Check it from time to time: `kutuphane erase verify --external FILE`.
+- **Delete dumps that are older than 30 days** (Enes decision 4 of #271, 2026-12-08). Content that was erased stays in
+  every dump made before the erasure; the shorter the retention, the sooner the last copy is gone. Count the days
+  from the time of the dump. This is a rule for the person who runs the backups: Kütüphane has no backup command and
+  deletes no dump.
+- **Restore in this order**, and let nobody use the service in between (the restore steps of
+  [Backups](#12-backups) start `postgres` alone, then the rest: do 1 to 3 between those two steps):
+  1. Restore the dump into the new volume (section 12).
+  2. Run the migrations of the release that you run now: `kutuphane migrate` (a no-op when the dump is current). The
+     dump may be older than the release, and `erase reapply` needs the erasure tables of this release.
+  3. Apply the erasures again, with the owner credential and the installation key:
+     `kutuphane erase reapply --from /safe/place/erasures.jsonl`. Always do this step if the installation ever ordered
+     an erasure, also when the restored database shows no erasure record (a dump from before the first erasure has none).
+     If the external copy is not at hand, do not open the service for traffic.
+  4. Check: `kutuphane erase verify --external /safe/place/erasures.jsonl`, and only then start the service for
+     traffic.
+- **What `reapply` does.** It reads the external copy and walks its chain from the genesis: links, hashes, and the
+  signature of the installation key on every record. A broken chain, a changed record, a copy from another
+  installation or a copy that does not carry the installation key's signatures is refused. Then the chain in the database
+  must be the start of the copy; if the copy is shorter, or holds other records, `reapply` refuses and changes
+  nothing (a file that is missing or that ends in a half line is also an error with no change). For each record that the
+  database lacks, in order, it does what `run` does for the digests, notes, answers and packages that the record
+  names (delete, redact, mark; every received package that failed verification loses its bytes, as in `run`) and
+  then stores the record as it is: the same id, hashes and signature, nothing is signed again, so the chain after
+  `reapply` equals the original. At the end it runs the vacuum and the statistics step of `run` on every table that an erasure can change and prints
+  `re-applied: er_…`, `counts` and `vacuum: …` (exit 1 when the vacuum is not `ok`: run the same command again).
+  If nothing is missing it prints `nothing to re-apply`, changes no row, and runs the vacuum again on every table that an
+  erasure can change (so a vacuum that failed before can be completed by the same command; exit 1 until it is `ok`).
+  The vacuum always covers all of these tables, also when `reapply` applied only some records. It holds the memory write lock and the
+  erasure lock like `run`, and runs in one transaction: it applies all missing records or none. It needs
+  `KUTUPHANE_CURATOR_DSN` and `KUTUPHANE_SIGNING_KEY` (the same key that signed the records; restore the key from its
+  own backup).
+- **What Kütüphane cannot guarantee:** dumps that someone keeps elsewhere (a copy on a laptop, an old volume, a cloud
+  snapshot); write-ahead-log archives and base backups (they hold the content until you delete them: apply the same
+  30-day rule); disk and volume snapshots; packages and journal or decision exports that were sent out before the
+  erasure; the cache of a consumer, and the embeddings or text that a `cloud_ok` provider received; the LLMDAP audit
+  volume and its chain, which keeps metadata (ids, hashes, times) of requests that touched the erased content. A copy
+  that you restore from such a source has the content again until `reapply` runs on it, and the copy itself is outside
+  Kütüphane.
 
 The database refuses to commit an erasure item (migration 056) while a row that it covers has no mark: for a digest, every passage of a version that lists it; for a note, an answer or an import, the row with that id. The record and the marks are written in one transaction. The same migration refuses, at its own commit, a blob, a passage or a note that is stored while a record names its digest or id, so a write that raced an erasure fails and can be run again. The owner can switch the checks off; `erase verify` still shows the record.
 
@@ -1441,7 +1491,10 @@ first, do the same in a scratch project (`-p kutuphane-t-<name>`, other host por
    `( … ) && …`, the shell ignores `set -e` inside the subshell.
 4. Only after `restore ok`, start the rest with the same `-f` and `--profile` options as the install:
    `docker compose up -d`. Check as in [install.md](install.md#upgrade), step 5. Writes after the dump are lost.
-   Embeddings and indexes are in the database, so no `kutuphane index` is needed.
+   Embeddings and indexes are in the database, so no `kutuphane index` is needed. If an erasure was ever
+   ordered on this installation, do not start the rest before you have applied the erasures again: do the steps of
+   [Backup and restore](#backup-and-restore) between step 3 and this step. Do not judge this from the restored
+   database: a dump from before the first erasure holds no record of it.
 
 The new volume is now your database; keep `pgdata-restored.yaml` in the file list. After you have checked the new
 database, remove the old volume by hand (`docker volume ls`, then `docker volume rm <the old name>`): a project name

@@ -777,6 +777,24 @@ def cmd_erase_run(conn, args) -> int:
     return code
 
 
+def cmd_erase_reapply(conn, args) -> int:
+    """D89: after a restore from a dump older than some erasures, apply the records of the external copy that the
+    database lacks (the records are stored as they are, nothing is signed again). Needs the installation key."""
+    key = signing.load_private()
+    try:
+        listed = erasure.external_records(args.source)
+    except OSError as exc:
+        raise ValueError(f"--from: cannot read {args.source}: {exc.strerror}") from None
+    out = erasure.reapply(conn, key, listed)
+    if out["changed"]:
+        print("re-applied: " + ", ".join(out["applied"]))
+        print("counts: " + ", ".join(f"{k}={v}" for k, v in sorted(out["counts"].items())))
+    else:
+        print("status: nothing to re-apply: the database chain already holds every record of the external copy")
+    print(f"vacuum: {out['vacuum']}")
+    return 0 if out["vacuum"] == "ok" else 1
+
+
 def cmd_whoami(_conn, args) -> int:
     token = sys.stdin.readline().strip()  # never on the command line (shell history, process list)
     try:
@@ -1112,6 +1130,11 @@ def parser() -> argparse.ArgumentParser:
     er_run.add_argument("--append-to", help="also write the records of the chain that this file lacks to it, as JSONL "
                                             "(created 0600, fsync); keep it apart from the backups")
     er_run.set_defaults(fn=cmd_erase_run, curator_db=True)
+    er_re = ersub.add_parser("reapply", help="after a restore from a dump older than some erasures: apply the records "
+                                             "of the external copy that the database lacks; needs KUTUPHANE_SIGNING_KEY")
+    er_re.add_argument("--from", dest="source", required=True, metavar="FILE",
+                       help="the external JSONL of `erase run --append-to`; its chain is checked first")
+    er_re.set_defaults(fn=cmd_erase_reapply, curator_db=True)
     ev = ersub.add_parser("verify", help="check the chain of erasure records: hashes and signatures; exit 1 if broken")
     ev.add_argument("--links-only", action="store_true",
                     help="check links and hashes, not the signatures (the installation key is lost); says so")

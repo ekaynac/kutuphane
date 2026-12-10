@@ -233,6 +233,22 @@ def _scope_unknown(conn, by: str, erased: list[int]) -> list[dict]:
     return [{"kind": "note", "book": b, "ref": i} for s, b, i in rows if shown[s][0] != "human"]
 
 
+def _skill_work(conn, keys) -> tuple[list, list]:
+    """(the `skill_scan` rows, the `(book, content_id)` of the versions with a SKILL.md) that the files `keys` ((book,
+    content_id, path)) touch and that are not erased yet."""
+    version_keys = sorted({(b, c) for b, c, _ in keys})
+    by_version: dict[tuple, list[str]] = {}
+    for b, c, path in keys:
+        by_version.setdefault((b, c), []).append(path)
+    scans = [r for r in conn.execute("SELECT book, content_id, skill_path, id FROM skill_scan "
+                                     "WHERE erasure IS NULL AND (book, content_id) IN (SELECT * FROM unnest(%s::text[], "
+                                     "%s::text[]))", ([v[0] for v in version_keys], [v[1] for v in version_keys]))
+             if any(agentfiles.relative(r[2], p) is not None for p in by_version[(r[0], r[1])])]
+    skill_files = [v for v, paths in by_version.items()
+                   if any(p.rsplit("/", 1)[-1].lower() == agentfiles.SKILL_FILE for p in paths)]
+    return scans, skill_files
+
+
 def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers=()) -> tuple[dict, dict]:
     """(the plan, what `run` needs besides it: {keys, skill_files, scans, notes}); `notes` are the seqs of the rows."""
     _check_by(by)
@@ -284,16 +300,8 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
                            "SELECT 1 FROM jsonb_array_elements(p.manifest -> 'files') f WHERE f->>'sha256' = ANY(%s)) "
                            "ORDER BY id", (digest_list,)).fetchall()
 
+    scans, skill_files = _skill_work(conn, keys)
     version_keys = sorted({(b, c) for b, c, _ in keys})
-    by_version: dict[tuple, list[str]] = {}
-    for b, c, path in keys:
-        by_version.setdefault((b, c), []).append(path)
-    scans = [r for r in conn.execute("SELECT book, content_id, skill_path, id FROM skill_scan "
-                                     "WHERE erasure IS NULL AND (book, content_id) IN (SELECT * FROM unnest(%s::text[], "
-                                     "%s::text[]))", ([v[0] for v in version_keys], [v[1] for v in version_keys]))
-             if any(agentfiles.relative(r[2], p) is not None for p in by_version[(r[0], r[1])])]
-    skill_files = [v for v, paths in by_version.items()
-                   if any(p.rsplit("/", 1)[-1].lower() == agentfiles.SKILL_FILE for p in paths)]
     counts = {
         "blob": _count(conn, "SELECT count(*) FROM blob WHERE sha256 = ANY(%(d)s)", {"d": digest_list}),
         "chunk": _count(conn, _KEYED.format(table="chunk", where="t.erasure IS NULL"), arg),
@@ -517,18 +525,36 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
                   {"plan": plan_digest, "scope": fingerprint, **counts})
     last = conn.execute("SELECT hash FROM erasure ORDER BY seq DESC LIMIT 1").fetchone()
     sealed = seal(bytes(last[0]) if last else GENESIS, record, key)
+    seq = _store(conn, record, sealed)
+
+    done = _clear_rows(conn, seq, sealed["id"], keys=work["keys"], digests=digests,
+                       answers=[i for i, _ in answer_rows], note_seqs=work["notes"], skill_files=work["skill_files"],
+                       scans=work["scans"], imports=import_rows, feedback="runbook_feedback" in counts)
+    if done != {k: counts[k] for k in done}:  # the plan was computed under this lock: it cannot differ
+        raise RuntimeError("the erasure and its plan disagree; nothing was erased")
+    return {"changed": True, "erasure": sealed["id"], "counts": counts}
+
+
+def _store(conn, record: dict, sealed: dict) -> int:
+    """Insert a sealed record and its items; returns its `seq`. The marks come after it, in the same transaction."""
     seq = conn.execute(
         "INSERT INTO erasure (id, at, ordered_by, basis, request_ref, summary, prev, hash, signer, signature) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING seq",
-        (sealed["id"], datetime.fromisoformat(record["at"]), record["ordered_by"], basis, request_ref,
-         Jsonb(record["summary"]), sealed["prev"], sealed["hash"], sealed["signer"], sealed["signature"])).fetchone()[0]
+        (sealed["id"], datetime.fromisoformat(record["at"]), record["ordered_by"], record["basis"],
+         record["request_ref"], Jsonb(record["summary"]), sealed["prev"], sealed["hash"], sealed["signer"],
+         sealed["signature"])).fetchone()[0]
     conn.cursor().executemany("INSERT INTO erasure_item (erasure, kind, ref, sha256) VALUES (%s, %s, %s, %s)",
                               [(seq, i["kind"], i["ref"], bytes.fromhex(i["sha256"]) if i["sha256"] else None)
                                for i in record["items"]])
+    return seq
 
-    keys = work["keys"]
+
+def _clear_rows(conn, seq: int, er: str, *, keys, digests, answers, note_seqs, skill_files, scans, imports,
+                feedback: bool) -> dict:
+    """The deletes, the redactions and the marks of the record `seq` (`er`), in the transaction that inserted it. Shared
+    by `run` and `reapply`. Returns the count of each table that it changed."""
     arg = {"b": [k[0] for k in keys], "c": [k[1] for k in keys], "p": [k[2] for k in keys], "seq": seq,
-           "d": digests, "answers": [i for i, _ in answer_rows], "nseq": work["notes"], "marker": NOTE_MARKER}
+           "d": digests, "answers": answers, "nseq": note_seqs, "marker": NOTE_MARKER}
     keyed = "unnest(%(b)s::text[], %(c)s::text[], %(p)s::text[]) AS a(book, content_id, path)"
     on = "a.book = t.book AND a.content_id = t.content_id AND a.path = t.path"
     done = {
@@ -542,9 +568,9 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
         "skill_frontmatter": conn.execute(
             "UPDATE skill_frontmatter SET skills = '{}'::jsonb, erasure = %s WHERE erasure IS NULL AND (book, "
             "content_id) IN (SELECT * FROM unnest(%s::text[], %s::text[]))",
-            (seq, [v[0] for v in work["skill_files"]], [v[1] for v in work["skill_files"]])).rowcount,
+            (seq, [v[0] for v in skill_files], [v[1] for v in skill_files])).rowcount,
         "skill_scan": conn.execute("UPDATE skill_scan SET findings = '[]'::jsonb, erasure = %s WHERE erasure IS NULL "
-                                   "AND id = ANY(%s)", (seq, work["scans"])).rowcount,
+                                   "AND id = ANY(%s)", (seq, scans)).rowcount,
         # A note is cleared whole (its text, tsv, decision and the flags that let a reader use it); its id, hash, links,
         # rights, Standing events and signed acts stay. Migration 055 refuses the mark on a row that keeps content.
         "note_vector": conn.execute("DELETE FROM note_vector WHERE note_seq = ANY(%(nseq)s)", arg).rowcount,
@@ -552,17 +578,15 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
                              "options = NULL, choice = NULL, erasure = %(seq)s WHERE seq = ANY(%(nseq)s) "
                              "AND erasure IS NULL", arg).rowcount,
     }
-    if "runbook_feedback" in counts:
+    if feedback:
         done["runbook_feedback"] = conn.execute(
             f"UPDATE runbook_feedback t SET note = NULL, erasure = %(seq)s FROM {keyed} WHERE {on} "
             "AND t.erasure IS NULL AND t.note IS NOT NULL", arg).rowcount
     done["package_import"] = 0
-    for pid, _, failed in import_rows:
-        _clear_import(conn, seq, sealed["id"], pid, failed)
+    for pid, _, failed in imports:
+        _clear_import(conn, seq, er, pid, failed)
         done["package_import"] += 1
-    if done != {k: counts[k] for k in done}:  # the plan was computed under this lock: it cannot differ
-        raise RuntimeError("the erasure and its plan disagree; nothing was erased")
-    return {"changed": True, "erasure": sealed["id"], "counts": counts}
+    return done
 
 
 def _manifest_only(package: bytes) -> bytes:
@@ -696,6 +720,105 @@ def _sees_sessions(conn) -> bool:
     from a role that is neither a superuser nor a member of pg_read_all_stats, and the count would be zero)."""
     return conn.execute("SELECT rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') FROM pg_roles "
                         "WHERE rolname = current_user").fetchone()[0]
+
+
+# --- reapply (D89 S5) -------------------------------------------------------------------------------------------
+
+BODY_FIELDS = ("v", "at", "ordered_by", "basis", "request_ref", "items", "summary")
+SEAL_FIELDS = ("id", "prev", "hash", "signer", "signature")
+ITEM_KINDS = ("digest", "note", "answer", "import")
+
+
+def _chain_of_copy(records: list[dict], public) -> list[tuple[dict, dict]]:
+    """[(record body, seal)] of an external copy, after the chain is walked from the genesis: every record must have
+    exactly the fields of a record, give its hash from the one before and be signed with `public`. ValueError names the
+    first record that does not."""
+    walked, prev = [], GENESIS
+    for n, record in enumerate(records, 1):
+        try:
+            if set(record) != {*BODY_FIELDS, *SEAL_FIELDS} or record["v"] != 1:
+                raise ValueError("fields")
+            for item in record["items"]:
+                if set(item) != {"kind", "ref", "sha256"} or item["kind"] not in ITEM_KINDS or not isinstance(
+                        item["ref"], str) or not (item["sha256"] is None or SHA256.match(item["sha256"])) or (
+                        item["kind"] == "import" and not item["ref"].isdecimal()):
+                    raise ValueError("item")
+            made = body(datetime.fromisoformat(record["at"]), record["ordered_by"], record["basis"],
+                        record["request_ref"], record["items"], record["summary"])
+            digest = record_hash(prev, made)
+            sealed = {"prev": bytes.fromhex(record["prev"]), "hash": bytes.fromhex(record["hash"]), "id": record["id"],
+                      "signer": record["signer"], "signature": bytes.fromhex(record["signature"])}
+            if not _same(made, {k: record[k] for k in BODY_FIELDS}) or sealed["prev"] != prev or (
+                    sealed["hash"] != digest or sealed["id"] != "er_" + digest.hex()):
+                raise ValueError("hash")
+            if sealed["signer"] != signing.fingerprint(public) or not signing.verify(
+                    signing.raw_public(public), sealed["signature"], digest):
+                raise ValueError("signature")
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            what = {"hash": "it does not link to the record before or does not give its hash",
+                    "signature": "it is not signed by the installation key"}.get(str(exc), "it is not a record")
+            raise ValueError(f"refused: record {n} of the external copy is bad: {what}; nothing was changed") from None
+        walked.append((made, sealed))
+        prev = digest
+    return walked
+
+
+def reapply(conn, key, external: list[dict]) -> dict:
+    """After a restore from a dump that is older than some erasures: apply the records of the external copy that the
+    database lacks. The copy is walked from the genesis (links, hashes, signatures with the installation key), and the
+    chain of the database must be the start of it. Each missing record is stored as it is (same id, hashes and
+    signature: nothing is signed again) and its items are applied as `run` applies them: the digests, the notes, the
+    answers and the packages it names, and every package that failed verification (it has no manifest). One
+    transaction under the memory write lock and the erasure lock, then the vacuum of `run`. The vacuum always covers every
+    table that an erasure can change (an earlier attempt may have stopped in it). Nothing missing changes no row. {changed, applied (er_…), counts,
+    vacuum}. ValueError: a refusal, nothing changed."""
+    if key is None:
+        raise ValueError(NO_KEY)
+    if not external:  # nothing to compare with: a copy that was emptied must not look like "nothing to re-apply"
+        raise ValueError("refused: the external copy holds no record; nothing was changed")
+    walked = _chain_of_copy(external, key.public_key())
+    with conn.transaction():
+        from . import notes as memory  # not at the top: notes imports this module
+        memory._lock(conn)
+        lock(conn)
+        if not (state := _walk(conn, key.public_key()))["ok"]:
+            raise ValueError(f"refused: the chain of this database is broken ({state['problem']}); nothing was changed")
+        chain = [rid for (rid,) in conn.execute("SELECT id FROM erasure ORDER BY seq")]
+        if len(external) < len(chain):
+            raise ValueError(f"refused: the external copy holds {len(external)} record(s) but the database chain holds "
+                             f"{len(chain)}: it ends before the chain; nothing was changed")
+        for rid, record in zip(chain, external):
+            if record["id"] != rid or not _same(record, record_line(conn, rid)):
+                raise ValueError("refused: the chain of this database is not the start of the external copy (another "
+                                 "installation, or a record that differs); nothing was changed")
+        counts: dict[str, int] = {}
+        applied = []
+        for made, sealed in walked[len(chain):]:
+            for table, n in _reapply_record(conn, made, sealed).items():
+                counts[table] = counts.get(table, 0) + n
+            applied.append(sealed["id"])
+    # Every table that an erasure can change, also when nothing is new: an earlier attempt may have stopped in its vacuum,
+    # after its records were stored, and this attempt may apply other records that touch other tables.
+    vacuum = _vacuum(conn, {t: 1 for t in TOUCHED}, applied[-1] if applied else chain[-1])
+    return {"changed": bool(applied), "applied": applied, "counts": counts, "vacuum": vacuum}
+
+
+def _reapply_record(conn, made: dict, sealed: dict) -> dict:
+    items = made["items"]
+    refs = {k: [i["ref"] for i in items if i["kind"] == k] for k in ITEM_KINDS}
+    seq = _store(conn, made, sealed)
+    keys = [tuple(r) for r in conn.execute(_AFFECTED, (refs["digest"],))]
+    scans, skill_files = _skill_work(conn, keys)
+    note_seqs = [s for (s,) in conn.execute("SELECT seq FROM note WHERE id = ANY(%s) AND erasure IS NULL ORDER BY seq",
+                                            (refs["note"],))]
+    imports = conn.execute(
+        "SELECT id, encode(sha256(package), 'hex'), manifest IS NULL FROM package_import p WHERE erasure IS NULL AND "
+        "(id = ANY(%s::bigint[]) OR (manifest IS NULL AND octet_length(package) > 0) OR EXISTS ("
+        "SELECT 1 FROM jsonb_array_elements(p.manifest -> 'files') f WHERE f->>'sha256' = ANY(%s))) ORDER BY id",
+        ([int(i) for i in refs["import"]], refs["digest"])).fetchall()
+    return _clear_rows(conn, seq, sealed["id"], keys=keys, digests=refs["digest"], answers=refs["answer"],
+                       note_seqs=note_seqs, skill_files=skill_files, scans=[r[3] for r in scans], imports=imports,
+                       feedback=conn.execute("SELECT to_regclass('runbook_feedback')").fetchone()[0] is not None)
 
 
 # --- the external copy -----------------------------------------------------------------------------------------
