@@ -22,6 +22,8 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
+from . import erasure
+
 MATCHES = ("exact", "overlap", "none")
 OVERLAP_MIN = 0.5  # the share of the old passage's word pairs that its successor must hold
 _WORD = re.compile(r"\w+")
@@ -30,16 +32,19 @@ _TOKEN = re.compile(r"\w+|[^\w\s]+")  # words and operator/punctuation runs, cas
 
 @dataclass(frozen=True)
 class Successor:
-    """The state of one passage reference now: `current`, `moved` (to `moved_to`, by `match`) or `stale`."""
+    """The state of one passage reference now: `current`, `moved` (to `moved_to`, by `match`) or `stale`; `erased`
+    (D89) is the erasure (er_…) that removed the text of the passage: the reference and its state stay."""
     status: str
     moved_to: str | None = None
     match: str | None = None
+    erased: str | None = None
 
     def out(self) -> dict:
-        """The keys a read adds to a passage reference, in a fixed order."""
-        if self.status != "moved":
-            return {"status": self.status}
-        return {"status": self.status, "moved_to": self.moved_to, "match": self.match}
+        """The keys a read adds to a passage reference, in a fixed order; `erased` only for an erased passage."""
+        out = {"status": self.status}
+        if self.status == "moved":
+            out |= {"moved_to": self.moved_to, "match": self.match}
+        return out | ({"erased": self.erased} if self.erased else {})
 
 
 CURRENT = Successor("current")
@@ -137,7 +142,8 @@ def _old(keys, current: dict) -> list:
 
 
 def resolve(conn, keys) -> dict:
-    """{key: Successor} for passage keys, from the stored map; a missing row is computed, not written."""
+    """{key: Successor} for passage keys, from the stored map; a missing row is computed, not written. A passage that
+    an erasure removed (D89) keeps its state and gets `erased`."""
     keys = {tuple(k) for k in keys}
     current = _current(conn, {k[0] for k in keys})
     old = _old(keys, current)
@@ -152,6 +158,14 @@ def resolve(conn, keys) -> dict:
         else:
             to, match = found[k]
             out[k] = STALE if to is None else Successor("moved", handle((k[0], *current[k[0]], k[3], to)), match)
+    if out:
+        cols = [list(c) for c in zip(*out)]
+        gone = {tuple(r[:5]): r[5] for r in conn.execute(
+            "SELECT k.b, k.ci, k.pi, k.p, k.o, " + erasure.PASSAGE_ERASURE.format(c="c") + " FROM chunk c "
+            "JOIN unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::int[]) AS k(b, ci, pi, p, o) "
+            "ON (c.book, c.content_id, c.profile_id, c.path, c.ordinal) = (k.b, k.ci, k.pi, k.p, k.o)", cols) if r[5]}
+        for k, er in gone.items():
+            out[k] = Successor(out[k].status, out[k].moved_to, out[k].match, er)
     return out
 
 

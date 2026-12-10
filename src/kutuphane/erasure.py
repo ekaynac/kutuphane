@@ -134,15 +134,20 @@ SELECT DISTINCT cv.book, cv.id, e->>'path'
 _AFFECTED_CTE = "affected AS (SELECT * FROM unnest(%(b)s::text[], %(c)s::text[], %(p)s::text[]) AS a(book, content_id, path))"
 _WITH_AFFECTED = "WITH " + _AFFECTED_CTE
 
+# The notes that an erasure takes whole: the named ones, every note that derives (`derived_from` at creation) from an
+# affected passage or from an erased note (the traversal of notes._LINEAGE_PASSAGES, upwards), and the note with the
+# same id in another journal: the id is the hash of the text, so it is the same text (migration 056 asks for all).
 _ERASED_NOTES = "WITH RECURSIVE " + _AFFECTED_CTE + """, d(seq) AS (
     SELECT n.seq FROM note n JOIN unnest(%(rb)s::text[], %(ri)s::text[]) r(book, id) USING (book, id)
-     WHERE n.erasure IS NULL
     UNION
     SELECT l.src FROM note_link l JOIN affected a ON a.book = l.dst_book AND a.content_id = l.dst_content_id
                                                  AND a.path = l.dst_path
      WHERE l.type = 'derived_from' AND l.creation
     UNION
-    SELECT l.src FROM d JOIN note_link l ON l.dst_note = d.seq WHERE l.type = 'derived_from' AND l.creation)
+    SELECT x.seq FROM d CROSS JOIN LATERAL (
+        SELECT l.src AS seq FROM note_link l WHERE l.dst_note = d.seq AND l.type = 'derived_from' AND l.creation
+        UNION ALL
+        SELECT t.seq FROM note n JOIN note t ON t.id = n.id WHERE n.seq = d.seq) x)
 SELECT n.seq, n.book, n.id FROM note n WHERE n.seq IN (SELECT seq FROM d) AND n.erasure IS NULL ORDER BY 2, 3
 """
 
@@ -213,8 +218,23 @@ def plan(conn, **scope) -> dict:
         return _plan(conn, **scope)[0]
 
 
+def _scope_unknown(conn, by: str, erased: list[int]) -> list[dict]:
+    """The notes that stay and could still derive from an erased item: no recorded `derived_from` input and an origin
+    other than `human` (the kstd `erase.py` rule: reported, never called clean). Only the journals where `by` holds
+    curate are looked at, so the list tells nothing about other journals."""
+    from . import origin  # not at the top: origin imports gate, which imports this module
+    journals = [b for (b,) in conn.execute("SELECT book FROM journal ORDER BY 1")
+                if authz.direct(conn, by, f"book:{b}", "curate").allowed]
+    rows = conn.execute(
+        "SELECT n.seq, n.book, n.id FROM note n WHERE n.book = ANY(%s) AND n.erasure IS NULL "
+        "AND n.seq <> ALL(%s::bigint[]) AND NOT EXISTS (SELECT 1 FROM note_link l WHERE l.src = n.seq "
+        "AND l.type = 'derived_from' AND l.creation) ORDER BY 2, 3", (journals, erased)).fetchall()
+    shown = origin.shown(conn, [r[0] for r in rows], None)
+    return [{"kind": "note", "book": b, "ref": i} for s, b, i in rows if shown[s][0] != "human"]
+
+
 def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers=()) -> tuple[dict, dict]:
-    """(the plan, what `run` needs besides it: {keys, skill_files, scans})."""
+    """(the plan, what `run` needs besides it: {keys, skill_files, scans, notes}); `notes` are the seqs of the rows."""
     _check_by(by)
     if not (digests or files or versions or notes or answers):
         raise ValueError("name what to erase: --digest, --file, --version, --note or --answer")
@@ -284,6 +304,7 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
                                     {"b": [v[0] for v in skill_files], "c": [v[1] for v in skill_files]}),
         "skill_scan": len(scans),
         "note": len(erased_notes), "answer": len(answer_rows), "package_import": len(imports),
+        "note_vector": _count(conn, "SELECT count(*) FROM note_vector WHERE note_seq = ANY(%(n)s)", {"n": erased_seqs}),
     }
     if conn.execute("SELECT to_regclass('runbook_feedback')").fetchone()[0] is not None:
         counts["runbook_feedback"] = _count(conn, _KEYED.format(table="runbook_feedback",
@@ -307,8 +328,10 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
     result = {
         "v": 1, "ordered_by": by, "digests": digest_list, "counts": counts,
         "files": [{"book": b, "content_id": c, "path": p} for b, c, p in keys],
-        "notes": [r[2] for r in erased_notes], "answers": [r[0] for r in answer_rows], "imports": [r[0] for r in imports],
+        "notes": sorted({r[2] for r in erased_notes}), "answers": [r[0] for r in answer_rows],
+        "imports": [r[0] for r in imports],
         "review": [{"kind": "note", "book": b, "ref": n} for b, n in review if b in held],
+        "scope_unknown": _scope_unknown(conn, by, erased_seqs),
         "unresolved": [{"kind": "deliveries", "events": deliveries[0], "principals": deliveries[1]},
                        {"kind": "exports", "signed_packages_of_these_books": int(exported)},
                        # Fixed notes, no counts: a count would tell what exists outside the books of `by`.
@@ -318,7 +341,7 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
                                                                 "the bytes of all of them"}],
         "warnings": [{"kind": "current_version", **c} for c in current],
     }
-    work = {"keys": keys, "skill_files": skill_files, "scans": [r[3] for r in scans]}
+    work = {"keys": keys, "skill_files": skill_files, "scans": [r[3] for r in scans], "notes": erased_seqs}
     return {**result, "plan_digest": hashlib.sha256(ids.canonical(result)).hexdigest()}, work
 
 
@@ -383,7 +406,8 @@ NO_KEY = ("refused: an erasure is signed with the installation signing key; set 
           "(nothing was erased)")
 # The tables a run changes (also the keys of its counts): each that changed gets a VACUUM once it has committed.
 TOUCHED = ("blob", "chunk", "chunk_vector", "record_value", "answer", "package_import", "skill_frontmatter",
-           "skill_scan", "runbook_feedback")
+           "skill_scan", "runbook_feedback", "note", "note_vector")
+NOTE_MARKER = "[erased]"  # the body of a redacted note: migration 055 checks it before it lets the mark be set
 MANIFEST_MEMBERS = ("MANIFEST.json", "MANIFEST.sig")
 # What reading an archive that someone else made can raise (a bad pax header is a ValueError, a short one an EOFError).
 UNREADABLE = (tarfile.TarError, ValueError, EOFError, OverflowError)
@@ -421,7 +445,10 @@ def run(conn, key, *, by: str, plan_digest: str, basis: str, request_ref: str, *
         raise ValueError("--request-ref must be a ticket or file number: letters, digits and . _ : / # - only, at most "
                          "80 characters; never a name or free text")
     with conn.transaction():
-        lock(conn)  # the first statement: every later statement sees what committed before the lock was ours
+        from . import notes as memory  # not at the top: notes imports this module
+        memory._lock(conn)  # first: a memory write holds this lock until it commits, so the closure below is complete
+        lock(conn)  # then the erasure lock, as a memory write takes it at its commit; every later statement sees
+        # what committed before the locks were ours
         fingerprint = _scope_fingerprint(scope)
         done = conn.execute("SELECT seq, id, summary FROM erasure WHERE summary->>'plan' = %s", (plan_digest,)).fetchone()
         if done:  # the same right as for the first run: a record is not handed to a person who lacks curate now
@@ -443,8 +470,8 @@ def _scope_fingerprint(scope: dict) -> str:
 
 
 def _record_books(conn, seq: int) -> list[str]:
-    """The books that the record `seq` touched: the versions that list its digests, the source books of its answers
-    and the books of its packages (a package that failed verification names none)."""
+    """The books that the record `seq` touched: the versions that list its digests, the source books of its answers,
+    the journals of its notes and the books of its packages (a package that failed verification names none)."""
     return [b for (b,) in conn.execute(
         "SELECT DISTINCT b FROM (SELECT cv.book AS b FROM erasure_item i CROSS JOIN content_version cv "
         "CROSS JOIN LATERAL jsonb_array_elements(cv.manifest) e WHERE i.erasure = %(s)s AND i.kind = 'digest' "
@@ -453,7 +480,8 @@ def _record_books(conn, seq: int) -> list[str]:
         "JOIN package_import p ON p.id::text = i.ref WHERE i.erasure = %(s)s AND i.kind = 'import' "
         "UNION SELECT p.book FROM erasure_item i JOIN package_import p ON p.manifest @> jsonb_build_object("
         "'files', jsonb_build_array(jsonb_build_object('sha256', i.ref))) WHERE i.erasure = %(s)s "
-        "AND i.kind = 'digest') t WHERE b IS NOT NULL", {"s": seq})]
+        "AND i.kind = 'digest' UNION SELECT n.book FROM erasure_item i JOIN note n ON n.id = i.ref "
+        "WHERE i.erasure = %(s)s AND i.kind = 'note') t WHERE b IS NOT NULL", {"s": seq})]
 
 
 def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_ref: str, scope: dict) -> dict:
@@ -461,9 +489,6 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
     if plan["plan_digest"] != plan_digest:
         raise ValueError("refused: the plan changed since it was read; run `erase plan` again, check it, and use its "
                          "new digest (nothing was erased)")
-    if plan["notes"]:
-        raise ValueError("refused: this plan erases notes, and `erase run` does not erase notes in this version "
-                         "(nothing was erased)")
     open_jobs = conn.execute("SELECT count(*) FROM ask_job WHERE status = 'queued' OR "
                              "(status = 'running' AND lease_until > now())").fetchone()[0]
     if open_jobs:  # one of them may have read a passage of this plan; run again when they end
@@ -480,14 +505,14 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
     import_rows = conn.execute(
         "SELECT id, encode(sha256(package), 'hex'), manifest IS NULL FROM package_import WHERE erasure IS NULL AND "
         "(id = ANY(%s) OR (manifest IS NULL AND octet_length(package) > 0)) ORDER BY id", (plan["imports"],)).fetchall()
-    if not (new or answer_rows or import_rows):
+    if not (new or plan["notes"] or answer_rows or import_rows):
         return {"changed": False, "erasure": None, "counts": {}, "earlier": sorted(set(gone.values()))}
     items = ([{"kind": "digest", "ref": d, "sha256": None} for d in new]
+             + [{"kind": "note", "ref": i, "sha256": None} for i in plan["notes"]]  # the id is the hash of the text
              + [{"kind": "answer", "ref": i, "sha256": ids.sha256_hex(b.encode()) if b is not None else None}
                 for i, b in answer_rows]
              + [{"kind": "import", "ref": str(i), "sha256": h} for i, h, _ in import_rows])
-    counts = {**{k: v for k, v in plan["counts"].items() if k != "note"}, "digest": len(new),
-              "package_import": len(import_rows)}
+    counts = {**plan["counts"], "digest": len(new), "package_import": len(import_rows)}
     record = body(datetime.now(timezone.utc), plan["ordered_by"], basis, request_ref, items,
                   {"plan": plan_digest, "scope": fingerprint, **counts})
     last = conn.execute("SELECT hash FROM erasure ORDER BY seq DESC LIMIT 1").fetchone()
@@ -503,7 +528,7 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
 
     keys = work["keys"]
     arg = {"b": [k[0] for k in keys], "c": [k[1] for k in keys], "p": [k[2] for k in keys], "seq": seq,
-           "d": digests, "answers": [i for i, _ in answer_rows]}
+           "d": digests, "answers": [i for i, _ in answer_rows], "nseq": work["notes"], "marker": NOTE_MARKER}
     keyed = "unnest(%(b)s::text[], %(c)s::text[], %(p)s::text[]) AS a(book, content_id, path)"
     on = "a.book = t.book AND a.content_id = t.content_id AND a.path = t.path"
     done = {
@@ -520,6 +545,12 @@ def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_re
             (seq, [v[0] for v in work["skill_files"]], [v[1] for v in work["skill_files"]])).rowcount,
         "skill_scan": conn.execute("UPDATE skill_scan SET findings = '[]'::jsonb, erasure = %s WHERE erasure IS NULL "
                                    "AND id = ANY(%s)", (seq, work["scans"])).rowcount,
+        # A note is cleared whole (its text, tsv, decision and the flags that let a reader use it); its id, hash, links,
+        # rights, Standing events and signed acts stay. Migration 055 refuses the mark on a row that keeps content.
+        "note_vector": conn.execute("DELETE FROM note_vector WHERE note_seq = ANY(%(nseq)s)", arg).rowcount,
+        "note": conn.execute("UPDATE note SET body = %(marker)s, tsv = NULL, search = false, ai_input = false, "
+                             "options = NULL, choice = NULL, erasure = %(seq)s WHERE seq = ANY(%(nseq)s) "
+                             "AND erasure IS NULL", arg).rowcount,
     }
     if "runbook_feedback" in counts:
         done["runbook_feedback"] = conn.execute(

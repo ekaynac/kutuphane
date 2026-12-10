@@ -39,6 +39,11 @@ section with one line for each consumer below, and each "unchanged" line has a g
   return the plain `not found` (`no such note: …`). The prefix `not found` is the same, so the classification by
   prefix does not change. The check for the next change: grep `memory.py` for `erased` and
   `withheld`.
+- **Since D89 S4:** all additive. `left` of `since` also lists a note that a legal erasure removed
+  (`standing: retired`, plus the new key `erased`); a passage citation of an erased passage has the new key `erased`
+  next to its `status`. `journal export` and `decisions export` give an erased note `text: null`, `withheld: "erased"`
+  and `erased`. No key is renamed, no value of `standing` or `status` is new. The check for the next change: the same
+  grep of `memory.py` for `erased` and `withheld`; a client that caches note text must drop a note that is in `left`.
 
 ### 2. Coding-harness sessions (omp, Claude Code, Codex)
 
@@ -55,7 +60,8 @@ section with one line for each consumer below, and each "unchanged" line has a g
   `systemctl --user start omp-kutuphane-tokens`.
 - **Announce:** change the skill **in the same PR**, and change the README recipe in `ekaynac/nobetci-mcp`.
 - **Since D89 S2 (legal erasure):** the skill has the row `erased` in the table of fields and the line for
-  `not found: erased (er_…)`. S4 will add the erased notes to `left`.
+  `not found: erased (er_…)`. **Since S4:** the skill says that `left` also lists a note that was legally erased
+  (`erased: er_…`) and that the text must then be dropped.
 
 ### 3. InfraMedic (#144)
 

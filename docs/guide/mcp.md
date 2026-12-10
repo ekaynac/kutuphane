@@ -496,13 +496,16 @@ each dimension that its scope bounds; a code citation with a target must be `ver
 - A passage citation keeps its stored handle, with `status` as in `open_citation`; a re-index never drops it.
 - A note that a legal erasure removed (D89) is `retired` with `text: null`, `withheld: "erased"` and `erased: "er_…"`
   (the key is there only for such a note). It is never `pending` and not in the curator queue.
+- A passage citation whose text a legal erasure removed keeps its `status` and has `erased: "er_…"` too (only then).
 - A retired item has `successor` (or `null`). `acceptance`: `{kind, by, at}` (D85; also in `neighbours` and
   `open_citation`). An approved item has `kind` `curator_passkey` (a passkey act in curator web) or `operator_cli`
   (`kutuphane note standing`), `by` the approving curator (`user:…`) and `at` the time; any other item has `kind`
   `none`, `by` and `at` `null`. It is for display: it replaces the old `approved_by` and changes nothing about
   `current`. With a live confirmation: `entered_by` and `confirmed_by`. An item too large
   alone has its text cut and `text_cut: true`.
-- `left`: `{ref, standing, seq, successor}` for notes that a Standing change after `since` moved out. `books`: the
+- `left`: `{ref, standing, seq, successor}` for notes that a Standing change after `since` moved out; a note that a
+  legal erasure removed after `since` is there too, with `standing: "retired"` and `erased: "er_…"` (the key is there
+  only for such a note): drop your copy of its text. `books`: the
   journals you may read now; drop cached notes of others. `excluded`: notes passed over by the code rule or a
   missing context. Follow `cursor` until `next_cursor` is `null`. `_meta` has the labels.
 

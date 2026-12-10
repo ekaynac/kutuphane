@@ -383,22 +383,26 @@ def _passages_exist(conn, cites) -> None:
             raise NotFound(f"no such passage: {c.handle}")
 
 
-def effective_standing(conn, seqs, w: int) -> dict:
+def effective_standing(conn, seqs, w: int, *, before_erasure: bool = False) -> dict:
     """{seq: (value, event seq)}: the latest Standing event with seq <= w, else ("pending", None) (§4.2). A note that
     an erasure (D89) redacted is ("retired", its last event): its parts are gone, so nothing can sign it or
-    fall back to pending, and no new Standing value exists. An approval
+    fall back to pending, and no new Standing value exists. With `before_erasure`, a note that an erasure after `w`
+    redacted keeps the value that its events gave at `w` (what a reader had then; `since` needs it to see what left).
+    An approval
     that a person signed on the phone (an act event) counts only while the note's stored parts give the signed id
     (canonical.py, Astra review #19): an approval of other parts is not an approval of these, so the note is
     ("pending", that event)."""
-    rows = conn.execute("SELECT s.seq, e.value, e.seq, e.act, n.erasure IS NOT NULL "
+    rows = conn.execute("SELECT s.seq, e.value, e.seq, e.act, n.erasure "
                         "FROM unnest(%s::bigint[]) AS s(seq) "
                         "LEFT JOIN LATERAL (SELECT value, seq, act FROM standing_event WHERE note_seq = s.seq "
                         "AND seq <= %s ORDER BY seq DESC LIMIT 1) e ON true "
                         "LEFT JOIN note n ON n.seq = s.seq", (list(seqs), w)).fetchall()
-    signed = {seq for seq, value, _, act, gone in rows if value == "approved" and act is not None and not gone}
+    signed = {seq for seq, value, _, act, redacted in rows
+              if value == "approved" and act is not None and redacted is None}
     whole = canonical.intact(conn, signed)
-    return {seq: ("retired" if gone else "pending" if value is None or (seq in signed and seq not in whole)
-                  else value, event) for seq, value, event, _, gone in rows}
+    return {seq: ("retired" if redacted is not None and not (before_erasure and redacted > w)
+                  else "pending" if value is None or (seq in signed and seq not in whole) else value, event)
+            for seq, value, event, _, redacted in rows}
 
 
 _COMPONENTS = """

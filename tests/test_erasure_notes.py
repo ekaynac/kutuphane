@@ -77,3 +77,51 @@ def test_a_curator_who_opens_a_redacted_note_by_its_ref_sees_no_text(env, client
     item = curatorqueue.note(env, U, ref)["item"]
     assert item["text"] is None and item["withheld"] == "erased" and item["erased"] == er
     assert item["standing"] == "retired" and item["integrity"] is None
+
+
+# --- S4: through `erase run` --------------------------------------------------------------------------------------
+
+def test_a_run_retires_the_closure_in_the_queue_in_verify_acts_and_in_since(env, client, key, okf_dir):
+    from datetime import datetime, timedelta, timezone
+
+    from kutuphane import authz, catalog, erasure, profiles
+    from kutuphane.source import read_source
+    from conftest import licensed
+    from test_curatorweb import A, LOCAL
+    from test_erasure_readers import content_id
+    from test_notes import handle
+
+    catalog.publish(env, book="kitap", title="kitap", files=read_source(licensed(okf_dir)), policy=LOCAL,
+                    profile=profiles.spec("chunked"))
+    authz.grant(env, "book:kitap", "read", U)
+    authz.grant(env, "book:kitap", "curate", U)
+    authz.delegate(env, delegator=U, delegate_to=A, obj="book:kitap", mode="read",
+                   expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
+    p = handle(env, "kitap")
+    root = note(env, "Personal data on the first page", links=[{"type": "derived_from", "ref": p}])
+    child = note(env, "A note derived from the personal data", links=[{"type": "derived_from", "ref": root}])
+    other = note(env, "An ordinary note about backups")
+    auth = ready(env, client)
+    act(client, auth, [{"ref": root, "to": "approved"}])
+    act(client, auth, [{"ref": other, "to": "approved"}])
+    assert passkey.verify_acts(env, CFG) == {"acts": 2, "problems": []}
+    assert curatorqueue.queue(env, U)["pending"] == 1  # the child
+    before = notesquery.watermark(env)
+    scope = {"files": [f"kitap/{p.split('/', 2)[2].rsplit('#', 1)[0]}@{content_id(env)}"]}
+    plan = erasure.plan(env, by=U, **scope)["plan_digest"]
+    out = erasure.run(env, key, by=U, plan_digest=plan, basis="gdpr_17", request_ref="T-9", **scope)
+    assert out["counts"]["note"] == 2
+    seqs = [seq_of(env, r) for r in (root, child, other)]
+    assert [notes.effective_standing(env, [s], notes.NOW)[s][0] for s in seqs] == ["retired", "retired", "approved"]
+    # not in the queue, no act on it, its signed act is counted as erased and is no problem
+    assert curatorqueue.queue(env, U)["pending"] == 0
+    assert passkey.verify_acts(env, CFG) == {"acts": 2, "problems": [], "erased": 1}
+    with pytest.raises(curation.IntegrityRefused, match="erased"):
+        curation.check_integrity(env, seqs[0], root.split("@")[1])
+    # since: both left, with the erasure; the approved note that stays does not
+    page = notesquery.query_notes(env, Actor(U, channel="http"), for_model=False, book=J, since=before,
+                                  sets=("current", "open"))
+    assert sorted((x["ref"], x["standing"], x["erased"]) for x in page["left"]) == sorted(
+        (r, "retired", out["erasure"]) for r in (root, child))
+    # the signed reason of an act stays as it was signed (R5: editing it would break verify-acts)
+    assert env.execute("SELECT count(*) FROM curator_challenge WHERE payload ->> 'reason' = 'checked'").fetchone()[0] >= 2

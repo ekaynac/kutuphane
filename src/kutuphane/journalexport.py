@@ -16,6 +16,8 @@
   book in its `source_books` (count `restricted`) or derived from a file with `license: unknown` (count
   `licence_unknown`, #143) is left out; a note that depends on a blocked skill (D71) has `text` and `decision` null
   and `withheld` set, and does not import.
+- **An erased note (D89):** the record stays with its id, Standing, links and history; `text` and `decision` are null,
+  `withheld` is `erased` and `erased` names the erasure. It does not import.
 - **Rights travel with the note (docs/23 principle 5):** `ai_input` and `train` limit model use, not a copy, so the
   text goes out with `ai_use` (note AND journal closure now). The decision export, a training set, gates on them.
 """
@@ -27,7 +29,8 @@ ACTION = "export_journal"
 
 _NOTES = f"""
 SELECT n.seq, n.id, n.kind, n.body, n.class_key, n.scope_repo, n.scope_branch, n.scope_paths, n.observed_commit,
-       n.applies_to, n.written_at, n.options, n.choice, {decisions.RESTRICTED_SOURCE}
+       n.applies_to, n.written_at, n.options, n.choice, (SELECT e.id FROM erasure e WHERE e.seq = n.erasure),
+       {decisions.RESTRICTED_SOURCE}
   FROM note n WHERE n.book = %s AND n.seq <= %s ORDER BY n.seq
 """
 _NAMED_BOOKS = """
@@ -73,9 +76,10 @@ def _records(conn, book: str, w: int) -> tuple[list[dict], dict]:
         "WHERE note_seq = ANY(%s) AND seq <= %s ORDER BY seq", (seqs, w)))
     records = []
     for (seq, note_id, kind, body, class_key, repo, branch, paths, commit, applies_to, written_at, options,
-         choice) in rows:
+         choice, erased) in rows:
         records.append({
-            "id": note_id, "kind": kind, "text": body, "standing": standing[seq][0], "role": notes.KIND_ROLE[kind],
+            "id": note_id, "kind": kind, "text": None if erased else body, "standing": standing[seq][0],
+            "role": notes.KIND_ROLE[kind],
             "window": noteimport.KIND_TIME[kind], "origin": origin[seq][0], "created_at": decisions._iso(written_at),
             "scope": None if repo is None else {"repo": repo, "branch": branch, "paths": list(paths)},
             "commit": commit, "citations": [ref for _book, ref in cited.get(seq, [])],
@@ -88,6 +92,7 @@ def _records(conn, book: str, w: int) -> tuple[list[dict], dict]:
                          "at": decisions._iso(at)} for p, b, ch, c, o, at in writers.get(seq, [])],
             "outcomes": [{"task_ref": t, "result": r, "at": decisions._iso(at), "principal": p, "on_behalf_of": b,
                           "origin": o} for t, r, at, p, b, o in outcomes.get(seq, [])],
+            **({"erased": erased} if erased else {}),
             "_seq": seq, "_standing_seq": standing[seq][1]})
     return records, {"restricted": len(found) - len(free), "licence_unknown": len(unlicensed)}
 
@@ -100,7 +105,9 @@ def _finish(conn, book: str, final, records: list[dict]) -> list[dict]:
     now = decisions.rights(conn, final, [r["_seq"] for r in records])
     for r in records:
         seq = r.pop("_seq")
-        r["ai_use"], r["withheld"] = now[seq][0], gate.SKILL_WITHHELD if seq in final.blocked_notes else None
+        r["ai_use"] = now[seq][0]
+        r["withheld"] = (notesquery.ERASED if r.get("erased")  # D89: the erasure is the first reason
+                         else gate.SKILL_WITHHELD if seq in final.blocked_notes else None)
         if r["withheld"]:
             r["text"], r["decision"] = None, None
     return records
