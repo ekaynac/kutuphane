@@ -249,6 +249,12 @@ def test_a_file_that_is_missing_is_an_error_and_changes_nothing(world, key, owne
     assert cli.main(["erase", "reapply", "--from", str(tmp_path / "none.jsonl")]) == 2
     assert "none.jsonl" in capsys.readouterr().err
     assert tables_state(env) == state and residue(env)
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("")
+    assert cli.main(["erase", "reapply", "--from", str(empty)]) == 2  # an emptied copy is not "nothing to re-apply"
+    assert "no erasure record" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="holds no record"):
+        erasure.reapply(env, key, [])
     monkeypatch.delenv(signing.KEY_ENV)
     assert cli.main(["erase", "reapply", "--from", str(external)]) == 2  # no key: no check of the signatures
     assert tables_state(env) == state

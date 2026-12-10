@@ -774,6 +774,8 @@ def reapply(conn, key, external: list[dict]) -> dict:
     vacuum}. ValueError: a refusal, nothing changed."""
     if key is None:
         raise ValueError(NO_KEY)
+    if not external:  # nothing to compare with: a copy that was emptied must not look like "nothing to re-apply"
+        raise ValueError("refused: the external copy holds no record; nothing was changed")
     walked = _chain_of_copy(external, key.public_key())
     with conn.transaction():
         from . import notes as memory  # not at the top: notes imports this module
@@ -797,7 +799,7 @@ def reapply(conn, key, external: list[dict]) -> dict:
             applied.append(sealed["id"])
     if not applied:  # the command of an earlier attempt may have stopped in its vacuum: run it again, on every table
         return {"changed": False, "applied": [], "counts": {},
-                "vacuum": _vacuum(conn, {t: 1 for t in TOUCHED}, chain[-1]) if chain else None}
+                "vacuum": _vacuum(conn, {t: 1 for t in TOUCHED}, chain[-1])}
     return {"changed": True, "applied": applied, "counts": counts, "vacuum": _vacuum(conn, counts, applied[-1])}
 
 
