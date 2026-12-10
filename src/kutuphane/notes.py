@@ -492,13 +492,20 @@ def _same_request(prior, draft: Draft) -> None:
         raise ids.IdempotencyConflict("idempotency_key reused with another request")
 
 
+def _targets_exist(conn, draft: Draft) -> dict:
+    """{(book, id): …} of the notes that the draft links, and a check that they and every passage that it cites or
+    links exist and are not erased. NotFound otherwise."""
+    note_targets = [t for _, t in draft.links if t[0] == "note"]
+    found = _notes(conn, note_targets) if note_targets else {}
+    _passages_exist(conn, [c for _, c in draft.passages] + [t[1] for _, t in draft.links if t[0] == "passage"])
+    return found
+
+
 def _derive(conn, draft: Draft) -> tuple[bool, bool, bool, list[str], dict]:
     """Step 6 (database only): the note's search, ai_input, train (§21.3) and source_books from its dependencies
     (passage citations and derived_from targets), and the seq of every linked note. Every target must exist."""
     j_search, j_ai, j_train = _journal(conn, draft.book)
-    note_targets = [t for _, t in draft.links if t[0] == "note"]
-    found = _notes(conn, note_targets) if note_targets else {}
-    _passages_exist(conn, [c for _, c in draft.passages] + [t[1] for _, t in draft.links if t[0] == "passage"])
+    found = _targets_exist(conn, draft)
     rights = kstd.Rights(conn)
     allow_search, allow_ai, allow_train, books = j_search, j_ai, j_train, {draft.book}
     dependencies = [c for _, c in draft.passages] + [t[1] for k, t in draft.links
@@ -797,6 +804,7 @@ def propose(conn, actor: Actor, args: dict, embedder: llmdap.Routed | None = Non
             write_seq, seq, status, origin, origin_notice = again[0], again[1], "created" if again[2] else "existing", \
                 again[4], again[5]
         else:
+            _targets_exist(conn, draft)  # under the lock: an erasure that committed after step 6 is seen (D89)
             _check_limit(conn, actor)
             row = conn.execute("SELECT seq FROM note WHERE book = %s AND id = %s", (draft.book, draft.id)).fetchone()
             seq = row[0] if row else _insert_note(conn, draft, allow_search, allow_ai, allow_train, books)

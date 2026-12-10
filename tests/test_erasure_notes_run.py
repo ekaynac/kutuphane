@@ -289,3 +289,75 @@ def test_the_same_plan_twice_changes_nothing_the_second_time(s4, key):
     env.execute("UPDATE grant_tuple SET revoked_at = now() WHERE object = %s AND relation = 'curate'", (f"book:{J}",))
     with pytest.raises(PermissionError):
         erasure.run(env, key, by=BY, plan_digest=plan, basis="kvkk_m7", request_ref="T-3", **scope)
+
+
+# --- races ---------------------------------------------------------------------------------------------------------
+
+def test_a_derived_note_that_is_being_written_makes_the_run_stop_and_a_new_plan_erases_it(s4, conn2, key):
+    """A write that holds the memory lock when the run starts: the run waits for it, sees its note, and its old plan
+    no longer fits. After a new plan, the closure erases the note: no derived note stays."""
+    import threading
+    import time
+    env = s4
+    passage_handle = handle(env, "kitap")
+    scope = scope_of(env, passage_handle)
+    plan = erasure.plan(env, by=BY, **scope)["plan_digest"]
+    outcome = []
+
+    def go():
+        try:
+            outcome.append(erasure.run(env, key, by=BY, plan_digest=plan, basis="kvkk_m7", request_ref="T-1", **scope))
+        except Exception as exc:  # noqa: BLE001 (checked below)
+            outcome.append(exc)
+    conn2.execute("BEGIN")
+    ref = derived(conn2, "Quibblewick is in a note that is still being written", passage_handle)
+    thread = threading.Thread(target=go)
+    thread.start()
+    time.sleep(0.7)
+    assert not outcome  # the run waits for the writer
+    conn2.execute("COMMIT")
+    thread.join(30)
+    assert len(outcome) == 1 and isinstance(outcome[0], ValueError) and "plan changed" in str(outcome[0])
+    assert env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 0
+    out = erase(env, key, **scope)
+    assert out["counts"]["note"] == 1
+    assert env.execute("SELECT count(*) FROM note WHERE erasure IS NULL AND book || '@' || id = %s",
+                       (ref,)).fetchone()[0] == 0
+
+
+def test_a_propose_that_checked_its_passage_before_the_run_fails_at_its_commit(s4, conn2, key, monkeypatch):
+    """The write read the passage while it existed; the run commits before the write takes the memory lock. The write
+    must fail: a derived note of an erased passage is never stored after the run."""
+    env = s4
+    passage_handle = handle(env, "kitap")
+    scope = scope_of(env, passage_handle)
+    monkeypatch.setattr(erasure, "_vacuum", lambda *a: "ok")  # the open write would hold the vacuum
+    real = notes._embed
+
+    def erase_meanwhile(*args, **kw):
+        monkeypatch.setattr(notes, "_embed", real)
+        erase(conn2, key, **scope)
+        return real(*args, **kw)
+    monkeypatch.setattr(notes, "_embed", erase_meanwhile)
+    with pytest.raises(gate.NotFound, match="no such passage"):
+        derived(env, "Quibblewick is derived after the passage was checked", passage_handle)
+    env.rollback()
+    assert env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 1
+    assert env.execute("SELECT count(*) FROM note WHERE erasure IS NULL AND body LIKE 'Quibblewick%%'"
+                       ).fetchone()[0] == 0
+
+
+def test_a_scope_unknown_change_between_plan_and_run_changes_the_digest_and_the_run_refuses(s4, key):
+    env, c = s4, Closure(s4)
+    scope = scope_of(env, c.passage)
+    before = erasure.plan(env, by=BY, **scope)
+    propose(env, mcp(), text="A new note with no recorded input")
+    env.commit()
+    after = erasure.plan(env, by=BY, **scope)
+    assert len(after["scope_unknown"]) == len(before["scope_unknown"]) + 1
+    assert after["plan_digest"] != before["plan_digest"]
+    assert after["notes"] == before["notes"] and after["counts"] == before["counts"]  # only scope_unknown moved
+    with pytest.raises(ValueError, match="plan changed"):
+        erasure.run(env, key, by=BY, plan_digest=before["plan_digest"], basis="kvkk_m7", request_ref="T-1", **scope)
+    assert env.execute("SELECT count(*) FROM erasure").fetchone()[0] == 0
+    assert env.execute("SELECT count(*) FROM note WHERE erasure IS NOT NULL").fetchone()[0] == 0
