@@ -1142,11 +1142,9 @@ Withdrawing does not erase. For a legal erasure (KVKK art. 7, GDPR art. 17), rea
 
 A person can order the erasure of a file, a version, a note or a stored answer. Kütüphane then replaces the content
 with a marker, keeps the ids, hashes, rights, origin and acceptance records, and writes an append-only, signed record
-that holds no erased content. **This version has the two read-only commands `erase plan` and `erase verify`.
-`erase run`, which erases, arrives in a later version.** Until then, if a published file holds personal data or a secret,
-withdraw it as above and stop the old-version reads: publish the remaining files to a new book, grant `read` on the
-new book, and revoke every grant on the old book (`kutuphane revoke`). The bytes stay in the database. Rotate a
-leaked secret at its source.
+that holds no erased content. **This version has `erase plan` (read only), `erase run` (erases files, versions, answers
+and received packages; not notes) and `erase verify`.** If a note holds personal data, withdraw it as above: this
+version cannot erase a note yet.
 
 Only the owner credential runs `erase` (`KUTUPHANE_CURATOR_DSN`). There is no MCP tool, HTTP route or curator page for it.
 
@@ -1154,7 +1152,7 @@ Only the owner credential runs `erase` (`KUTUPHANE_CURATOR_DSN`). There is no MC
 export KUTUPHANE_CURATOR_DSN=…
 kutuphane erase plan --by user:ayse --digest <sha256>
 kutuphane erase plan --by user:ayse --file <book>/<path>@<content_id> --note <book>@nt_<hex> --answer <id>
-kutuphane erase verify
+kutuphane erase verify [--external /safe/place/erasures.jsonl]
 ```
 
 - `--by` is a person (`user:<name>`). `agent:` and `role:` are refused. The person must hold `curate` on **every** book
@@ -1170,8 +1168,8 @@ kutuphane erase verify
 - `review` lists the notes that only cite or link an erased passage, in the books where `--by` holds `curate`. They
   stay, and the person decides on each. `unresolved` lists what Kütüphane cannot reach or cannot see: reads that
   delivered the files and packages that this installation signed for these books (copies outside the database; counts
-  of the touched books only), and two fixed notes: notes in books without `curate` are not listed, and a received
-  package that failed verification has no manifest, so its files are not looked up. The plan shows nothing about
+  of the touched books only), and two fixed notes: notes in books without `curate` are not listed, and every received
+  package that failed verification has no manifest and is not looked up: `run` clears the bytes of all of them. The plan shows nothing about
   books where `--by` lacks `curate`. `warnings` shows a version that is the current one of its book: publish a
   version without the file first.
 - `verify` walks the chain of erasure records: each record must link to the one before, give its hash and carry a valid
@@ -1181,14 +1179,109 @@ kutuphane erase verify
   The database refuses to change, delete or truncate a record. The owner can switch that off; `verify` then finds a
   record that was changed, one that was removed from the start or the middle, and one that was put in. It cannot find
   that the last records, or all of them, were removed: a chain cut at the end is still a valid chain. Keep a copy of
-  the id of the last record outside the database to know (`erase run` will write one).
+  the id of the last record outside the database to know (`erase run --append-to` writes it; `verify --external`
+  uses it).
 
-The erasure does not reach backups, packages that were sent out earlier, model providers or LLMDAP.
+#### `erase run`
+
+```bash
+export KUTUPHANE_SIGNING_KEY=/path/to/installation-key.pem
+kutuphane erase plan --by user:ayse --file <book>/<path>@<content_id>          # read the plan, keep its plan_digest
+kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <plan_digest> \
+    --basis kvkk_m7 --request-ref TICKET-123 --append-to /safe/place/erasures.jsonl
+```
+
+- `run` takes the same scope flags as `plan` and the `plan_digest` of that plan. In one transaction, under the erasure
+  lock, it computes the plan again. If the digest is not the same (something that the plan lists, or the reads of
+  these files that it counts, changed), `run` stops and erases nothing: run `plan` again and check it.
+- `--basis` is a fixed code: `kvkk_m7`, `gdpr_17`, `court_order`, `contract` or `other`. `--request-ref` is a ticket
+  or file number (letters, digits and `. _ : / # -`, at most 80 characters). It is never a name or free text; the
+  database refuses anything else. The record holds no name, no file name and no free text.
+- `run` refuses to start without the installation signing key (`KUTUPHANE_SIGNING_KEY`) and while an ask job is
+  queued or running (a job that read a passage before the run must not store its answer). `ask_library` also checks its
+  passages in the transaction that stores its answer and fails with `not found: erased (er_…)` when a passage was
+  erased meanwhile. Run `erase run` again when the jobs have ended.
+- **What it deletes:** the file bytes (`blob`), the passage vectors, and the hashes of the JSONL records.
+  **What it redacts** (the row stays, the content goes): passage text and index (`chunk`), the body of a stored
+  answer that used the passages (the question of the asker stays), a received package (it keeps `MANIFEST.json` and
+  `MANIFEST.sig`, and a package that waited for approval is rejected), the skill front matter and scan findings of an
+  erased `SKILL.md`, and the free note of kept runbook feedback. **Every received package that failed verification
+  loses its bytes in every `erase run`, whatever the scope** (the rows, their status, hashes and times stay; the
+  original reasons stay and get the marker `erased (er_…)` added; the `findings` and `diff` of the row are cleared,
+  because they can quote content; the record holds the hash of each upload). Such a package has no manifest, so no one can say safely which files it holds:
+  a package is an archive that anyone can build in any format (nested, compressed, encoded), and a check that looks for
+  an erased file can always be passed by a new format. So `run` does not read these packages at all and clears all of
+  them that were received before the run (receiving takes the same lock, so none arrives meanwhile). Packages that were
+  admitted (they have a manifest) lose only their file members and keep `MANIFEST.json` and `MANIFEST.sig`; one that
+  lists none of the erased files is not touched. Every touched row gets the
+  `erasure` mark.
+- **What stays:** the ids, the content hashes (digest, `nt_…` ids, answer and package hashes), the file names and
+  paths in manifests and in the access log, the rights, origin and acceptance records, and the question of a stored
+  answer. A hash of a short or guessable text can be tested by a guess.
+- **The record:** one `erasure` row, chained and signed with the installation key, with one item per digest, answer
+  and package. `--append-to FILE` also writes to a JSONL file (created `0600`, flushed to disk) every record of the
+  chain that the file does not hold yet, in chain order, under the erasure lock. Keep that file apart from the
+  backups: a restore from an old backup needs it to apply the erasure again (a later version). If the file could not
+  be written, `run` says so (exit 1); run the same command again to write it. The file is opened once, never through a symbolic link, and must be a regular file of the same user that no one else
+  can read. A file that is not the start of the chain (a gap, a duplicate, a foreign id, another
+  order, a record that differs from the database), is refused and not changed. The file and its folder are flushed to disk on every call.
+- **Output and exit codes:** `erasure: er_…`, `status`, `counts`, `vacuum: ok`, and the external copy.
+  Never content. Exit 3: `--by` lacks `curate`. Exit 2: a refusal. Exit 1: the vacuum or the external copy failed
+  (the erasure itself is committed).
+- **The same plan twice** changes nothing: the second run says `already applied; nothing changed`, prints the same
+  record, and runs the vacuum again. It needs the same right: `--by` must hold `curate` on every book that the record
+  touched. The record keeps a hash of the scope flags; the digest of a plan that was run for one scope is refused for
+  another. A new plan for a file that is already erased erases only what is new; if nothing is new, `run` prints
+  `already erased by: er_…` and `vacuum: not run` (it checked nothing): to vacuum and check again, run the command of
+  that earlier erasure again.
+- **Notes:** this version does not erase notes. A plan that lists a note (`--note`, or a note derived from an erased
+  passage) is refused. Notes and the closure of `derived_from` come in a later version.
+- `verify --external FILE` also reads the external copy. Every record in it must be in the chain, once, in the order of
+  the chain, and equal to the record there. If not, `verify` exits 1 with `tail` (records were removed), `order` or
+  `content`.
+
+**The vacuum.** After the commit, `run` runs `VACUUM (FULL)` on each table that it changed, outside the transaction.
+A plain `VACUUM` is not enough: it frees the rows for reuse and leaves their bytes in the file. `VACUUM (FULL)` writes
+the table and its indexes anew, locks the table while it runs, and needs free disk for a copy. Plan the run for a quiet
+hour. `run` waits for a transaction that has the table open.
+
+**The planner statistics.** `VACUUM (FULL)` does not touch them, and they can hold values of the erased text: the view
+`pg_stats` (`most_common_vals` of `chunk.text`, `most_common_elems` of `chunk.tsv`) shows them to every role that may
+read the table, and the catalog `pg_statistic` keeps them in its own file. So after the vacuum, `run` clears the statistics of each changed table and of its indexes and runs `ANALYZE` on
+the table, in one transaction (a plain `ANALYZE` keeps the old statistics of a table that is now empty), then runs
+`VACUUM (FULL) pg_statistic`, and also
+`pg_statistic_ext_data` when a changed table has extended statistics (`CREATE STATISTICS`). A catalog can be rewritten
+only by a superuser: with any other role `run` prints `vacuum: unverified` (exit 1); run the same command with the owner
+role. The rewrite locks the statistics of the whole database for a moment: the planner reads them when it plans a
+query, so queries that start in that moment wait.
+
+`vacuum: ok` is printed only when the statistics step ran and no other session, replication slot or prepared transaction holds a snapshot from
+before the erasure or before that statistics transaction: such a snapshot keeps the old row versions, and their bytes, in the files whatever the vacuum does.
+If one does, the output says `vacuum: blocked` and exits 1: end that session (or wait for it), then run the same
+command again (it runs the vacuum again and changes nothing else). A database role that is not a superuser and not a
+member of `pg_read_all_stats` cannot see the sessions of other roles: it gets `vacuum: unverified` (exit 1); grant it
+`pg_read_all_stats` and run the command again. If the vacuum fails, the output says `vacuum: failed` and exits 1; run
+the same command again, or run `VACUUM (FULL)` by hand on the tables that it names.
+
+**Check the physical result by hand (not part of the tests).** On a scratch copy: run the erasure, `CHECKPOINT`, then
+search the data directory for a distinctive string of the erased content (`grep -rl <string> $PGDATA`). Only the
+write-ahead log (`pg_wal`) may still hold it. A tested run on PostgreSQL 17 (a short file in two books, `ANALYZE`,
+erase) found nothing else; before the statistics step, `pg_statistic` held the text.
+
+**What it cannot reach:** backups and dumps (they keep the content; a restore brings it back); the write-ahead log and
+its archives, until the segments are recycled; packages and journal or decision exports that were sent out
+earlier; copies that a model provider or an embedder (`cloud_ok` books) received; LLMDAP and its records; the cache of
+a consumer; and the file names, paths and hashes that stay. Disk encryption is the answer for the files of a lost
+disk.
+
+**There is no rollback.** After the first erasure, do not go back to a version of Kütüphane that does not know the
+erasure record (a version from before D89): it serves an empty passage as if it were the text, and `index` embeds it. Do not
+restore a backup from before an erasure without applying the erasure again.
 
 The database refuses to commit an erasure item (migration 056) while a row that it covers has no mark: for a digest, every passage of a version that lists it; for a note, an answer or an import, the row with that id. The record and the marks are written in one transaction. The same migration refuses, at its own commit, a blob, a passage or a note that is stored while a record names its digest or id, so a write that raced an erasure fails and can be run again. The owner can switch the checks off; `erase verify` still shows the record.
 
-**How every reader answers an erased item.** This version already knows an erasure record (a marked row, a digest or
-an id in `erasure_item`), so that nothing can come back after `erase run` arrives. The rule: a caller who may read the
+**How every reader answers an erased item.** Every reader knows an erasure record (a marked row, a digest or an id in
+`erasure_item`), so nothing comes back after `erase run`. The rule: a caller who may read the
 book is told; any other caller gets the refusal that he got before (nothing leaks).
 
 - `open_citation`, `read_document`, `GET /v1/citation`, `GET /v1/files/…`, a `skill://` read: `404` with the text
@@ -1381,5 +1474,5 @@ with a warning that names the package that is not public.
 | [7](#7-curation) | `note standing`, `note rollback`, `note expire`, `curator enroll`, `curator passkeys`, `curator revoke-passkey`, `curator end-sessions`, `curator cancel-enrollment`, `curator verify-acts`, `curator queue`, `curator report`, `curator web` ([install](install.md#curator-web)) |
 | [8](#8-outcomes-and-decision-export) | `decisions export` |
 | [9](#9-code-repositories) | `repo add`, `repo remove` |
-| [10](#10-packages) | `export`, `pack`, `receive`, `imports`, `approve-import`, `reject-import`, `erase plan`, `erase verify` |
+| [10](#10-packages) | `export`, `pack`, `receive`, `imports`, `approve-import`, `reject-import`, `erase plan`, `erase run`, `erase verify` |
 | [11](#11-audit-and-logs) | `whoami`, `explain` |

@@ -162,6 +162,7 @@
       "\"model answer content is not text\"",
       "\"model answer has no choices[0].message.content\"",
       "answer_id",
+      "erased",
       "f\"answer {answer_id} belongs to another principal\""
     ],
     "audit.py": [

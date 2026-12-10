@@ -1,15 +1,24 @@
-"""Legal erasure (D89, #271): the plan of an erasure and the check of its record. Slice S1: nothing here writes.
+"""Legal erasure (D89, #271): the plan of an erasure, its run and the check of its record.
 
 A person orders an erasure (`--by user:…`) and must hold `curate` on every book it touches. The plan lists what an
 erasure would remove (counts, digests, ids, `(book, version, path)`), never content. Its digest is the hash of the
-canonical plan; a later `erase run` (S3) must find the same digest.
+canonical plan; `run` (S3) recomputes the plan under the erasure lock and stops when the digest differs.
 
 The record of an erasure is chained: hash = sha256(prev || canonical body), signed with the installation key
 (`signing.py`, the key of the packages). `verify` walks it.
 """
 import hashlib
+import io
+import json
+import os
 import re
-from datetime import timezone
+import stat
+import tarfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+import psycopg
+from psycopg.types.json import Jsonb
 
 from . import agentfiles, authz, ids, signing
 
@@ -43,13 +52,44 @@ def seal(prev: bytes, record_body: dict, key) -> dict:
             "signature": key.sign(digest)}
 
 
-def verify(conn, public=None) -> dict:
+def verify(conn, public=None, external: list[dict] | None = None) -> dict:
     """Walk the chain by `seq`: link, hash, id and (with `public`, an Ed25519 public key) the signature of each
     record. {ok, records, signatures, first_bad_seq, problem}. Without a key the signatures are not checked.
-    One snapshot: a record that is written while this runs is not half seen."""
+    `external`: the records of a copy kept outside the database, in file order (`external_records`). Every one must be
+    in the chain, once, in chain order, and equal to the record of the chain; else a tail (or a record) was cut or
+    the copy was changed: a chain cut at its end is still a valid chain. One snapshot: a record that is written while
+    this runs is not half seen."""
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        return _walk(conn, public)
+        result = _walk(conn, public)
+        if external is not None:
+            if not result["ok"]:
+                result["external"] = "not checked"
+            elif problem := _external_problem(conn, external):
+                result.update(ok=False, external="bad", problem=problem)
+            else:
+                result["external"] = "ok"
+        return result
+
+
+def _same(a: dict, b: dict) -> bool:
+    """Equal as canonical JSON, which is what the hash covers: in Python `1 == True`, in the record they differ."""
+    return ids.canonical(a) == ids.canonical(b)
+
+
+def _external_problem(conn, external: list[dict]) -> str | None:
+    listed = [r.get("id") for r in external]
+    seqs = dict(conn.execute("SELECT id, seq FROM erasure WHERE id = ANY(%s)", (listed,)).fetchall())
+    for rid in listed:
+        if rid not in seqs:
+            return (f"tail: record {rid} of the external copy is not in the chain; records were removed, or this "
+                    "database is from before them")
+    if [seqs[r] for r in listed] != sorted(seqs[r] for r in listed) or len(set(listed)) != len(listed):
+        return "order: the external copy does not list the records once each, in the order of the chain"
+    for record in external:
+        if not _same(record, record_line(conn, record["id"])):
+            return f"content: record {record['id']} of the external copy differs from the record of the chain"
+    return None
 
 
 def _walk(conn, public) -> dict:
@@ -170,10 +210,11 @@ def plan(conn, **scope) -> dict:
     on a touched book (the book is not named)."""
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        return _plan(conn, **scope)
+        return _plan(conn, **scope)[0]
 
 
-def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers=()) -> dict:
+def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers=()) -> tuple[dict, dict]:
+    """(the plan, what `run` needs besides it: {keys, skill_files, scans})."""
     _check_by(by)
     if not (digests or files or versions or notes or answers):
         raise ValueError("name what to erase: --digest, --file, --version, --note or --answer")
@@ -272,11 +313,13 @@ def _plan(conn, *, by: str, digests=(), files=(), versions=(), notes=(), answers
                        {"kind": "exports", "signed_packages_of_these_books": int(exported)},
                        # Fixed notes, no counts: a count would tell what exists outside the books of `by`.
                        {"kind": "review_not_listed", "note": "notes in books where --by lacks curate are not listed"},
-                       {"kind": "imports_not_readable", "note": "a received package that failed verification has no "
-                                                                "manifest; its files are not looked up"}],
+                       {"kind": "imports_not_readable", "note": "every received package that failed verification "
+                                                                "has no manifest and is not looked up; `run` clears "
+                                                                "the bytes of all of them"}],
         "warnings": [{"kind": "current_version", **c} for c in current],
     }
-    return {**result, "plan_digest": hashlib.sha256(ids.canonical(result)).hexdigest()}
+    work = {"keys": keys, "skill_files": skill_files, "scans": [r[3] for r in scans]}
+    return {**result, "plan_digest": hashlib.sha256(ids.canonical(result)).hexdigest()}, work
 
 
 # --- the readers (D89 S2): what an erasure took away, as a reader asks for it ----------------------------------
@@ -331,3 +374,399 @@ def lock(conn) -> None:
     the check to the write that the check guards: a decision that the record does not name something stays true until
     the transaction ends."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('kutuphane-erasure', 0))")
+
+
+# --- the run (D89 S3) -----------------------------------------------------------------------------------------
+
+REQUEST_REF = re.compile(r"^[A-Za-z0-9._:/#-]{1,80}\Z")  # a ticket number, as migration 055 holds it; never a name
+NO_KEY = ("refused: an erasure is signed with the installation signing key; set KUTUPHANE_SIGNING_KEY "
+          "(nothing was erased)")
+# The tables a run changes (also the keys of its counts): each that changed gets a VACUUM once it has committed.
+TOUCHED = ("blob", "chunk", "chunk_vector", "record_value", "answer", "package_import", "skill_frontmatter",
+           "skill_scan", "runbook_feedback")
+MANIFEST_MEMBERS = ("MANIFEST.json", "MANIFEST.sig")
+# What reading an archive that someone else made can raise (a bad pax header is a ValueError, a short one an EOFError).
+UNREADABLE = (tarfile.TarError, ValueError, EOFError, OverflowError)
+
+
+def sources_erased(conn, sources) -> str | None:
+    """The erasure (er_…) of the first of the passages `sources` ([{book, content_id, profile_id, path, ordinal}], as an
+    answer stores them) that an erasure removed, else None. Takes the erasure lock and holds it to the end of the
+    transaction: a run that commits later waits until this answer is stored, and one that committed earlier is seen."""
+    lock(conn)
+    cols = ("book", "content_id", "profile_id", "path", "ordinal")
+    row = conn.execute(
+        "SELECT x FROM (SELECT " + PASSAGE_ERASURE.format(c="chunk") + " AS x FROM chunk JOIN unnest(%s::text[], "
+        "%s::text[], %s::text[], %s::text[], %s::int[]) s(book, content_id, profile_id, path, ordinal) "
+        "USING (book, content_id, profile_id, path, ordinal)) t WHERE x IS NOT NULL LIMIT 1",
+        [[s[c] for s in sources] for c in cols]).fetchone()
+    return row[0] if row else None
+
+
+def run(conn, key, *, by: str, plan_digest: str, basis: str, request_ref: str, **scope) -> dict:
+    """Erase what the plan lists, in one transaction under the erasure lock, then VACUUM (FULL) the changed tables.
+    `scope` is the scope of `plan`; the plan is computed again here and must give `plan_digest`. `key`: the Ed25519
+    installation key that signs the record. A plan that was run before changes nothing and returns its record.
+    {changed, erasure (er_… or None), counts, vacuum, earlier (the records that already erased everything, when there
+    was nothing new)}. ValueError: a refusal (nothing was erased); PermissionError:
+    `by` lacks curate on a touched book."""
+    _check_by(by)
+    if key is None:
+        raise ValueError(NO_KEY)
+    if not (isinstance(plan_digest, str) and SHA256.match(plan_digest)):
+        raise ValueError("--plan must be the plan_digest that `erase plan` printed")
+    if basis not in BASES:
+        raise ValueError(f"--basis must be one of: {', '.join(BASES)}")
+    if not (isinstance(request_ref, str) and REQUEST_REF.match(request_ref)):
+        raise ValueError("--request-ref must be a ticket or file number: letters, digits and . _ : / # - only, at most "
+                         "80 characters; never a name or free text")
+    with conn.transaction():
+        lock(conn)  # the first statement: every later statement sees what committed before the lock was ours
+        fingerprint = _scope_fingerprint(scope)
+        done = conn.execute("SELECT seq, id, summary FROM erasure WHERE summary->>'plan' = %s", (plan_digest,)).fetchone()
+        if done:  # the same right as for the first run: a record is not handed to a person who lacks curate now
+            _require_curate(conn, by, _record_books(conn, done[0]))
+            if done[2].get("scope") != fingerprint:
+                raise ValueError("refused: this plan digest was run for another scope (nothing was changed)")
+            result = {"changed": False, "erasure": done[1],
+                      "counts": {k: v for k, v in done[2].items() if k not in ("plan", "scope")}}
+        else:
+            result = _apply(conn, key, plan_digest, fingerprint, basis, request_ref, {"by": by, **scope})
+    return {**result, "vacuum": _vacuum(conn, result["counts"], result["erasure"])}
+
+
+def _scope_fingerprint(scope: dict) -> str:
+    """A hash of what the person named (digests, files, versions, notes, answers; not who): the record keeps it, so
+    the same plan digest cannot be run again for another scope. Names are hashed, not stored."""
+    named = {k: sorted(scope.get(k) or ()) for k in ("digests", "files", "versions", "notes", "answers")}
+    return hashlib.sha256(ids.canonical(named)).hexdigest()
+
+
+def _record_books(conn, seq: int) -> list[str]:
+    """The books that the record `seq` touched: the versions that list its digests, the source books of its answers
+    and the books of its packages (a package that failed verification names none)."""
+    return [b for (b,) in conn.execute(
+        "SELECT DISTINCT b FROM (SELECT cv.book AS b FROM erasure_item i CROSS JOIN content_version cv "
+        "CROSS JOIN LATERAL jsonb_array_elements(cv.manifest) e WHERE i.erasure = %(s)s AND i.kind = 'digest' "
+        "AND e->>'sha256' = i.ref UNION SELECT unnest(a.source_books) FROM erasure_item i JOIN answer a "
+        "ON a.id = i.ref WHERE i.erasure = %(s)s AND i.kind = 'answer' UNION SELECT p.book FROM erasure_item i "
+        "JOIN package_import p ON p.id::text = i.ref WHERE i.erasure = %(s)s AND i.kind = 'import' "
+        "UNION SELECT p.book FROM erasure_item i JOIN package_import p ON p.manifest @> jsonb_build_object("
+        "'files', jsonb_build_array(jsonb_build_object('sha256', i.ref))) WHERE i.erasure = %(s)s "
+        "AND i.kind = 'digest') t WHERE b IS NOT NULL", {"s": seq})]
+
+
+def _apply(conn, key, plan_digest: str, fingerprint: str, basis: str, request_ref: str, scope: dict) -> dict:
+    plan, work = _plan(conn, **scope)
+    if plan["plan_digest"] != plan_digest:
+        raise ValueError("refused: the plan changed since it was read; run `erase plan` again, check it, and use its "
+                         "new digest (nothing was erased)")
+    if plan["notes"]:
+        raise ValueError("refused: this plan erases notes, and `erase run` does not erase notes in this version "
+                         "(nothing was erased)")
+    open_jobs = conn.execute("SELECT count(*) FROM ask_job WHERE status = 'queued' OR "
+                             "(status = 'running' AND lease_until > now())").fetchone()[0]
+    if open_jobs:  # one of them may have read a passage of this plan; run again when they end
+        raise ValueError(f"refused: {open_jobs} ask job(s) are open; run again when they have ended (nothing was erased)")
+
+    digests = plan["digests"]
+    gone = of_digests(conn, digests)
+    new = sorted(set(digests) - set(gone))
+    answer_rows = conn.execute("SELECT id, body FROM answer WHERE id = ANY(%s) AND erasure IS NULL ORDER BY id",
+                               (plan["answers"],)).fetchall()
+    # An admitted package (it has a manifest) that lists an erased file keeps its manifest and signature. A package that
+    # failed verification has no manifest and cannot be searched safely, so EVERY such package that was received before
+    # this run (the lock is held: none can arrive meanwhile) loses its bytes, unread. The hash is made in the database.
+    import_rows = conn.execute(
+        "SELECT id, encode(sha256(package), 'hex'), manifest IS NULL FROM package_import WHERE erasure IS NULL AND "
+        "(id = ANY(%s) OR (manifest IS NULL AND octet_length(package) > 0)) ORDER BY id", (plan["imports"],)).fetchall()
+    if not (new or answer_rows or import_rows):
+        return {"changed": False, "erasure": None, "counts": {}, "earlier": sorted(set(gone.values()))}
+    items = ([{"kind": "digest", "ref": d, "sha256": None} for d in new]
+             + [{"kind": "answer", "ref": i, "sha256": ids.sha256_hex(b.encode()) if b is not None else None}
+                for i, b in answer_rows]
+             + [{"kind": "import", "ref": str(i), "sha256": h} for i, h, _ in import_rows])
+    counts = {**{k: v for k, v in plan["counts"].items() if k != "note"}, "digest": len(new),
+              "package_import": len(import_rows)}
+    record = body(datetime.now(timezone.utc), plan["ordered_by"], basis, request_ref, items,
+                  {"plan": plan_digest, "scope": fingerprint, **counts})
+    last = conn.execute("SELECT hash FROM erasure ORDER BY seq DESC LIMIT 1").fetchone()
+    sealed = seal(bytes(last[0]) if last else GENESIS, record, key)
+    seq = conn.execute(
+        "INSERT INTO erasure (id, at, ordered_by, basis, request_ref, summary, prev, hash, signer, signature) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING seq",
+        (sealed["id"], datetime.fromisoformat(record["at"]), record["ordered_by"], basis, request_ref,
+         Jsonb(record["summary"]), sealed["prev"], sealed["hash"], sealed["signer"], sealed["signature"])).fetchone()[0]
+    conn.cursor().executemany("INSERT INTO erasure_item (erasure, kind, ref, sha256) VALUES (%s, %s, %s, %s)",
+                              [(seq, i["kind"], i["ref"], bytes.fromhex(i["sha256"]) if i["sha256"] else None)
+                               for i in record["items"]])
+
+    keys = work["keys"]
+    arg = {"b": [k[0] for k in keys], "c": [k[1] for k in keys], "p": [k[2] for k in keys], "seq": seq,
+           "d": digests, "answers": [i for i, _ in answer_rows]}
+    keyed = "unnest(%(b)s::text[], %(c)s::text[], %(p)s::text[]) AS a(book, content_id, path)"
+    on = "a.book = t.book AND a.content_id = t.content_id AND a.path = t.path"
+    done = {
+        "chunk_vector": conn.execute(f"DELETE FROM chunk_vector t USING {keyed} WHERE {on}", arg).rowcount,
+        "record_value": conn.execute(f"DELETE FROM record_value t USING {keyed} WHERE {on}", arg).rowcount,
+        "chunk": conn.execute(f"UPDATE chunk t SET text = '', tsv = ''::tsvector, erasure = %(seq)s FROM {keyed} "
+                              f"WHERE {on} AND t.erasure IS NULL", arg).rowcount,
+        "blob": conn.execute("DELETE FROM blob WHERE sha256 = ANY(%(d)s)", arg).rowcount,
+        "answer": conn.execute("UPDATE answer SET body = NULL, erasure = %(seq)s WHERE id = ANY(%(answers)s) "
+                               "AND erasure IS NULL", arg).rowcount,
+        "skill_frontmatter": conn.execute(
+            "UPDATE skill_frontmatter SET skills = '{}'::jsonb, erasure = %s WHERE erasure IS NULL AND (book, "
+            "content_id) IN (SELECT * FROM unnest(%s::text[], %s::text[]))",
+            (seq, [v[0] for v in work["skill_files"]], [v[1] for v in work["skill_files"]])).rowcount,
+        "skill_scan": conn.execute("UPDATE skill_scan SET findings = '[]'::jsonb, erasure = %s WHERE erasure IS NULL "
+                                   "AND id = ANY(%s)", (seq, work["scans"])).rowcount,
+    }
+    if "runbook_feedback" in counts:
+        done["runbook_feedback"] = conn.execute(
+            f"UPDATE runbook_feedback t SET note = NULL, erasure = %(seq)s FROM {keyed} WHERE {on} "
+            "AND t.erasure IS NULL AND t.note IS NOT NULL", arg).rowcount
+    done["package_import"] = 0
+    for pid, _, failed in import_rows:
+        _clear_import(conn, seq, sealed["id"], pid, failed)
+        done["package_import"] += 1
+    if done != {k: counts[k] for k in done}:  # the plan was computed under this lock: it cannot differ
+        raise RuntimeError("the erasure and its plan disagree; nothing was erased")
+    return {"changed": True, "erasure": sealed["id"], "counts": counts}
+
+
+def _manifest_only(package: bytes) -> bytes:
+    """The tar of a package without its content members: MANIFEST.json and MANIFEST.sig, as they were. b"" when the
+    package cannot be read."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(package), mode="r:") as tar:
+            kept = {m.name: tar.extractfile(m).read() for m in tar if m.isreg() and m.name in MANIFEST_MEMBERS}
+    except UNREADABLE:
+        return b""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name in MANIFEST_MEMBERS:
+            if name in kept:
+                info = tarfile.TarInfo(name)
+                info.size, info.mtime = len(kept[name]), 0
+                tar.addfile(info, io.BytesIO(kept[name]))
+    return out.getvalue()
+
+
+def _clear_import(conn, seq: int, er: str, pid: int, failed: bool) -> None:
+    """A package that failed verification keeps no bytes at all (it is not read). An admitted one keeps MANIFEST.json and
+    MANIFEST.sig, and if it was awaiting approval it is rejected, so it cannot publish a file that is gone."""
+    package = b""
+    if not failed:
+        package = _manifest_only(bytes(conn.execute("SELECT package FROM package_import WHERE id = %s",
+                                                    (pid,)).fetchone()[0]))
+    conn.execute("UPDATE package_import SET package = %s, findings = '[]'::jsonb, diff = NULL, erasure = %s, "
+                 "reasons = reasons || %s, decided_by = CASE WHEN status = 'verified' THEN ordered.who ELSE decided_by END, "
+                 "decided_at = CASE WHEN status = 'verified' THEN now() ELSE decided_at END, "
+                 "status = CASE WHEN status = 'verified' THEN 'rejected' ELSE status END "
+                 "FROM (SELECT ordered_by AS who FROM erasure WHERE seq = %s) ordered WHERE id = %s",
+                 (package, seq, Jsonb([f"erased ({er})"]), seq, pid))
+
+
+# Who can still see the rows that the erasure deleted or replaced: a session, a replication slot or a prepared
+# transaction whose snapshot is not newer than the erasure transaction. While one exists, VACUUM keeps the old row
+# versions (their bytes) in the file, whatever it reports.
+_HOLDERS = """
+SELECT count(*) FROM (
+    SELECT coalesce(backend_xmin, backend_xid) AS x FROM pg_stat_activity
+     WHERE pid <> pg_backend_pid() AND backend_type <> 'autovacuum worker'
+    UNION ALL SELECT xmin FROM pg_replication_slots
+    UNION ALL SELECT catalog_xmin FROM pg_replication_slots
+    UNION ALL SELECT transaction FROM pg_prepared_xacts) h
+ WHERE x IS NOT NULL AND age(x) >= age(%s::xid)
+"""
+
+
+def _vacuum(conn, counts: dict, record_id: str | None) -> str:
+    """VACUUM (FULL) of the tables that the run changed, outside any transaction: a plain VACUUM frees the dead rows
+    for reuse but leaves their bytes in the file (tried on PostgreSQL 17); FULL writes the table and its indexes anew.
+    It locks the table while it runs. Then the planner statistics are rebuilt: they hold values of the erased text
+    (`pg_stats.most_common_vals`, `most_common_elems`) and `VACUUM FULL` does not touch them. Each changed table is
+    ANALYZEd, and `pg_statistic` (and `pg_statistic_ext_data` when a table has extended statistics) gets a
+    `VACUUM (FULL)`, which only a superuser may run on a catalog. 'ok' only when no older snapshot held the old row
+    versions before or after it and the statistics step ran; else 'blocked …' (the bytes stay until those end: run the
+    command again), 'unverified …' or why it did not run."""
+    if record_id is None:  # this command erased nothing, so it has no snapshot to compare with and no table to vacuum
+        return ("not run: this command erased nothing, so it did not vacuum or check anything; run the command of the "
+                "earlier erasure again to vacuum and check its tables")
+    tables = [t for t in TOUCHED if counts.get(t)]
+    if not tables:
+        return "ok"
+    try:
+        sees_all = _sees_sessions(conn)
+        xid = conn.execute("SELECT xmin::text FROM erasure WHERE id = %s", (record_id,)).fetchone()[0]
+        holders = conn.execute(_HOLDERS, (xid,)).fetchone()[0] if int(xid) > 2 else 0  # 2: frozen, long ago
+        for table in tables:
+            if conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None:
+                conn.execute(f"VACUUM (FULL) {table}")
+        # the old rows of the statistics die in the transaction of `_statistics`: a snapshot that is not newer than
+        # it can still see them, even if it was opened after the erasure committed; it is looked for right after that
+        # transaction (a session may end during the rewrite that follows) and again at the end
+        stats_done, stats_xid, in_between = _statistics(conn, tables)
+        holders = max(holders, in_between, conn.execute(_HOLDERS, (stats_xid or xid,)).fetchone()[0])
+    except psycopg.Error as exc:
+        return f"failed ({type(exc).__name__}): run VACUUM (FULL) by hand on {', '.join(tables)}"
+    if holders:
+        return (f"blocked: {holders} other session(s), slot(s) or prepared transaction(s) hold a snapshot from before "
+                "the erasure, so the old bytes stay in the files until they end; run the same command again then")
+    if not stats_done:
+        return ("unverified: the planner statistics of the changed tables may still hold values of the erased text: "
+                "this database role is not a superuser, so it cannot run VACUUM (FULL) on pg_statistic; run the same "
+                "command with the owner role, or run ANALYZE on " + ", ".join(tables) + " and VACUUM (FULL) "
+                "pg_statistic (and pg_statistic_ext_data) as a superuser")
+    if not sees_all:
+        return ("unverified: this database role cannot see the snapshots of other sessions (it is not a superuser and "
+                "not a member of pg_read_all_stats), so it cannot tell whether old bytes stay in the files; grant "
+                "pg_read_all_stats to it and run the same command again")
+    return "ok"
+
+
+def _statistics(conn, tables: list[str]) -> tuple[bool, str | None, int]:
+    """Rebuild the planner statistics of the changed tables (and of their indexes), which hold values of the erased text.
+    As a superuser: in one transaction the old statistics are cleared, so that a table that is now empty (ANALYZE keeps
+    the old statistics of an empty table) and a column that ANALYZE does not visit keep nothing, and the tables are
+    ANALYZEd; then `pg_statistic` (and `pg_statistic_ext_data` when extended statistics exist) is rewritten by
+    `VACUUM (FULL)`. Returns (done, the transaction id of the clearing transaction, the snapshot holders that were found
+    right after it). (False, None, 0) when the role may not change a catalog: ANALYZE alone leaves the old row versions in `pg_statistic`, so it is run for the planner only."""
+    present = [t for t in tables if conn.execute("SELECT to_regclass(%s)", (t,)).fetchone()[0] is not None]
+    if not conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
+        for table in present:
+            conn.execute(f"ANALYZE {table}")
+        return False, None, 0
+    with conn.transaction():
+        conn.execute("DELETE FROM pg_statistic WHERE starelid = ANY(%(r)s::regclass[]) OR starelid IN (SELECT indexrelid "
+                     "FROM pg_index WHERE indrelid = ANY(%(r)s::regclass[]))", {"r": present})
+        extended = conn.execute("SELECT EXISTS (SELECT 1 FROM pg_statistic_ext e WHERE e.stxrelid = ANY(%s::regclass[]))",
+                                (present,)).fetchone()[0]
+        if extended:
+            conn.execute("UPDATE pg_statistic_ext_data SET stxdndistinct = NULL, stxddependencies = NULL, stxdmcv = NULL, "
+                         "stxdexpr = NULL WHERE stxoid IN (SELECT oid FROM pg_statistic_ext WHERE stxrelid = "
+                         "ANY(%s::regclass[]))", (present,))
+        for table in present:
+            conn.execute(f"ANALYZE {table}")
+        xid = conn.execute("SELECT pg_current_xact_id()::xid::text").fetchone()[0]
+    holders = conn.execute(_HOLDERS, (xid,)).fetchone()[0]
+    _rewrite_catalogs(conn, extended)
+    return True, xid, holders
+
+
+def _rewrite_catalogs(conn, extended: bool) -> None:
+    conn.execute("VACUUM (FULL) pg_statistic")
+    if extended:
+        conn.execute("VACUUM (FULL) pg_statistic_ext_data")
+
+
+def _sees_sessions(conn) -> bool:
+    """The role sees `backend_xmin` and `backend_xid` of the sessions of other roles (pg_stat_activity hides them
+    from a role that is neither a superuser nor a member of pg_read_all_stats, and the count would be zero)."""
+    return conn.execute("SELECT rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') FROM pg_roles "
+                        "WHERE rolname = current_user").fetchone()[0]
+
+
+# --- the external copy -----------------------------------------------------------------------------------------
+
+def record_line(conn, record_id: str) -> dict:
+    """A record as one line of the external copy: its body (ids, hashes, counts; no content, no name) and its seal."""
+    seq, at, by, basis, ref, summary, prev, digest, signer, signature = conn.execute(
+        "SELECT seq, at, ordered_by, basis, request_ref, summary, prev, hash, signer, signature FROM erasure "
+        "WHERE id = %s", (record_id,)).fetchone()
+    items = [{"kind": k, "ref": r, "sha256": s.hex() if s else None} for k, r, s in conn.execute(
+        "SELECT kind, ref, sha256 FROM erasure_item WHERE erasure = %s", (seq,))]
+    return {**body(at, by, basis, ref, items, summary), "id": record_id, "prev": bytes(prev).hex(),
+            "hash": bytes(digest).hex(), "signer": signer, "signature": bytes(signature).hex()}
+
+
+def _parse_copy(raw: bytes, label) -> tuple[list[dict], tuple[int, bytes] | None, bool]:
+    """(records, torn, newline) of the bytes of an external copy. `torn`: (the length to cut the file to, the cut-off
+    bytes) when the last line is not a whole record (a write that did not finish), else None. `newline`: the last
+    record is whole but lacks its newline."""
+    torn, newline = None, False
+    if raw and not raw.endswith(b"\n"):
+        head, _, last = raw.rpartition(b"\n")
+        try:
+            json.loads(last)
+            newline = True
+        except ValueError:
+            torn = (len(head) + 1 if head else 0, last)
+            raw = raw[:torn[0]]
+    try:
+        records = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+        if all(isinstance(r, dict) for r in records):
+            return records, torn, newline
+    except ValueError:
+        pass
+    raise ValueError(f"{label} is not a file of erasure records (one JSON record per line)")
+
+
+def _open_copy(path: Path) -> int:
+    """The descriptor of the file, opened once and never through a symbolic link, and checked on that descriptor: a
+    regular file of this user that no one else can read. A new file is created `0600`, and only if it is new."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        os.close(fd)
+        raise ValueError(f"{path} must be a regular file of this user that no one else can read (chmod 600)")
+    return fd
+
+
+def _line(conn, record_id: str) -> bytes:
+    return json.dumps(record_line(conn, record_id), sort_keys=True, separators=(",", ":")).encode() + b"\n"
+
+
+def sync_external(conn, path) -> int:
+    """Bring the external JSONL (created 0600) up to the chain: write, in chain order, every record that the file does
+    not hold yet. Under the erasure lock, which is taken before the file is opened, so two runs cannot write their
+    records in the wrong order or twice, and a record that an earlier attempt missed is written now. The file is opened
+    once, without following a link, and everything is read, checked and written through that one descriptor. It must
+    already be the start of the chain, once each, in order and equal to the records of the database; else it is
+    refused and not changed. A last line that an earlier write did not finish is cut off first, if it is the start of
+    the next record. The file and its folder are flushed to disk on every call, so a success is reported only after
+    that. Returns the number of records written."""
+    path = Path(path)
+    with conn.transaction():
+        lock(conn)
+        fd = _open_copy(path)
+        try:
+            chain = [rid for (rid,) in conn.execute("SELECT id FROM erasure ORDER BY seq")]
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), "rb") as source:
+                records, torn, newline = _parse_copy(source.read(), path)
+            listed = [r.get("id") for r in records]
+            todo = chain[len(listed):]
+            if (listed != chain[:len(listed)] or any(not _same(r, record_line(conn, r["id"])) for r in records)
+                    # a cut-off last line is the start of the next record of the chain, and nothing else
+                    or (torn is not None and not (todo and _line(conn, todo[0]).startswith(torn[1])))):
+                raise ValueError(f"{path} is not the start of the chain of erasure records, once each, in order and as "
+                                 "the database holds them; it was not changed")
+            if torn is not None:
+                os.ftruncate(fd, torn[0])
+            data = (b"\n" if newline else b"") + b"".join(_line(conn, rid) for rid in todo)
+            view = memoryview(data)
+            while view:  # a write can be short; the file is complete only when every byte is in it
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    return len(todo)
+
+
+def external_records(path) -> list[dict]:
+    """The records of an external copy, in file order."""
+    records, torn, _ = _parse_copy(Path(path).read_bytes(), path)
+    if torn is not None:
+        raise ValueError(f"{path} ends with a line that is not a whole record; run `erase run --append-to` again")
+    if not records or not all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in records):
+        raise ValueError(f"{path} holds no erasure record, or a line without an id")
+    return records
