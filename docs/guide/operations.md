@@ -1142,9 +1142,9 @@ Withdrawing does not erase. For a legal erasure (KVKK art. 7, GDPR art. 17), rea
 
 A person can order the erasure of a file, a version, a note or a stored answer. Kütüphane then replaces the content
 with a marker, keeps the ids, hashes, rights, origin and acceptance records, and writes an append-only, signed record
-that holds no erased content. **This version has `erase plan` (read only), `erase run` (erases files, versions, answers
-and received packages; not notes) and `erase verify`.** If a note holds personal data, withdraw it as above: this
-version cannot erase a note yet.
+that holds no erased content. **This version has `erase plan` (read only), `erase run` (erases files, versions, notes,
+stored answers and received packages) and `erase verify`.** `erase reapply` (apply the erasures again after a restore
+from a backup) and the rules for backups come in a later version.
 
 Only the owner credential runs `erase` (`KUTUPHANE_CURATOR_DSN`). There is no MCP tool, HTTP route or curator page for it.
 
@@ -1163,7 +1163,7 @@ kutuphane erase verify [--external /safe/place/erasures.jsonl]
 - The scopes are: `--digest` (a file digest: every book and version that lists it), `--file` (the digest of one file),
   `--version` (every file digest of a version), `--note` and `--answer`. Each can be repeated.
 - `plan` writes nothing and shows no content. It prints counts per table, the digests, the `(book, content_id, path)`
-  list, the notes (a note derived from an erased passage, directly or through other notes, is erased whole), the
+  list, the notes (the named ones, and every note derived from an erased passage or note: see **Notes** below), the
   answers that used the passages, the package imports, and a `plan_digest`: the SHA-256 of the plan.
 - `review` lists the notes that only cite or link an erased passage, in the books where `--by` holds `curate`. They
   stay, and the person decides on each. `unresolved` lists what Kütüphane cannot reach or cannot see: reads that
@@ -1201,8 +1201,11 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   queued or running (a job that read a passage before the run must not store its answer). `ask_library` also checks its
   passages in the transaction that stores its answer and fails with `not found: erased (er_…)` when a passage was
   erased meanwhile. Run `erase run` again when the jobs have ended.
-- **What it deletes:** the file bytes (`blob`), the passage vectors, and the hashes of the JSONL records.
-  **What it redacts** (the row stays, the content goes): passage text and index (`chunk`), the body of a stored
+- **What it deletes:** the file bytes (`blob`), the passage vectors, the vectors of erased notes (`note_vector`), and
+  the hashes of the JSONL records.
+  **What it redacts** (the row stays, the content goes): passage text and index (`chunk`), the text, search index,
+  decision options and choice of an erased note (`note`: its text is `[erased]`, and it can no longer be searched or
+  sent to a model), the body of a stored
   answer that used the passages (the question of the asker stays), a received package (it keeps `MANIFEST.json` and
   `MANIFEST.sig`, and a package that waited for approval is rejected), the skill front matter and scan findings of an
   erased `SKILL.md`, and the free note of kept runbook feedback. **Every received package that failed verification
@@ -1216,8 +1219,8 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   lists none of the erased files is not touched. Every touched row gets the
   `erasure` mark.
 - **What stays:** the ids, the content hashes (digest, `nt_…` ids, answer and package hashes), the file names and
-  paths in manifests and in the access log, the rights, origin and acceptance records, and the question of a stored
-  answer. A hash of a short or guessable text can be tested by a guess.
+  paths in manifests and in the access log, the rights, origin and acceptance records, the question of a stored
+  answer, and what a note keeps (see **Notes**). A hash of a short or guessable text can be tested by a guess.
 - **The record:** one `erasure` row, chained and signed with the installation key, with one item per digest, answer
   and package. `--append-to FILE` also writes to a JSONL file (created `0600`, flushed to disk) every record of the
   chain that the file does not hold yet, in chain order, under the erasure lock. Keep that file apart from the
@@ -1234,8 +1237,23 @@ kutuphane erase run  --by user:ayse --file <book>/<path>@<content_id> --plan <pl
   another. A new plan for a file that is already erased erases only what is new; if nothing is new, `run` prints
   `already erased by: er_…` and `vacuum: not run` (it checked nothing): to vacuum and check again, run the command of
   that earlier erasure again.
-- **Notes:** this version does not erase notes. A plan that lists a note (`--note`, or a note derived from an erased
-  passage) is refused. Notes and the closure of `derived_from` come in a later version.
+- **Notes:** `--note <journal>@nt_…` names a note. The erasure takes the note whole, and with it every note that
+  derives from an erased passage or from an erased note (a `derived_from` link made at creation, directly or through
+  other notes): a derived note is erased whole, never edited. The same text in another journal has the same `nt_…`
+  id, so it is erased too. `--by` needs `curate` on every journal of these notes; a missing right refuses the plan
+  and does not name the journal. A note that only cites or links (`cites`, `about`, `same_as`…) stays, and the plan
+  lists it in `review`; its citation shows `erased`. `scope_unknown` lists the notes that stay and could still derive
+  from the erased content: no `derived_from` input is recorded and the shown origin is not `human`. It is not proof
+  of a derivation, and an empty list is not proof that none exists; only the journals where `--by` holds `curate` are
+  looked at. The person decides on `review` and `scope_unknown`; a second plan with `--note` erases the ones that
+  they choose. `run` takes the memory write lock first, so no note is written meanwhile and the closure is complete.
+  **What a note keeps:** its id and content hash, its links and citations (handles and hashes), its rights, its
+  Standing events with their `reason`, its outcomes, the writer and origin records, `class_key`, the scope paths,
+  `applies_to` and `observed_commit`, and the passkey acts that signed it. Do not put personal data in these labels.
+  **A signed reason stays (limit):** the `reason` that a curator typed is part of the signed statement of the act
+  (`curator_challenge.payload`), and editing it would make `curator verify-acts` fail, so `erase run` does not touch it.
+  A curator must not quote a note in a reason. `verify-acts` counts the act of an erased note as `erased`, not as a
+  problem.
 - `verify --external FILE` also reads the external copy. Every record in it must be in the chain, once, in the order of
   the chain, and equal to the record there. If not, `verify` exits 1 with `tail` (records were removed), `order` or
   `content`.
@@ -1291,7 +1309,12 @@ book is told; any other caller gets the refusal that he got before (nothing leak
 - `reopen_answer`, `job_result`: `body: null`, evidence `text: null` with `erased: true`, and `erased: {erasure, at}`.
 - `query_notes`, `neighbours`: a redacted note is `retired`, `text: null`, `withheld: "erased"`, `erased: "er_…"`. It is
   never `pending`, not in the curator queue, and a curator act on it is refused. `kutuphane curator verify-acts` does
-  not count its signed act as a problem: the output has `erased: <n>` when there is such an act.
+  not count its signed act as a problem: the output has `erased: <n>` when there is such an act. A note that only
+  cites an erased passage stays, and the citation has `erased: "er_…"` next to its `status` (the same key in the curator
+  queue and in the decision export). `since` shows an erased note in `left` (`{ref, standing: "retired", seq,
+  erased, successor}`), so a consumer can drop its copy of the text. `journal export` and `decisions export` give an
+  erased note `text: null`, `withheld: "erased"` and `erased: "er_…"` (the decision export also has no
+  `text_sha256`, `options_sha256` or `choice_sha256` for it); `note import` refuses such a record.
 - `kutuphane explain`: a model call whose answer was erased and that has no LLMDAP record has `llmdap_status` `erased`,
   and `complete` does not count it as a gap. `erased` lists `{erasure, kind, ref}`. A call with no such erasure stays
   `missing`.

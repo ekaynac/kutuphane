@@ -722,7 +722,8 @@ def query_notes(conn, actor: Actor, *, for_model: bool, book=None, sets=("curren
         recurrence, clusters = _recurrence(conn, found, w) if found else ({}, {})
 
         changed = _changed(conn, [n.seq for n in found], since, w, read) if since is not None else None
-        then = notes.effective_standing(conn, [n.seq for n in found], since) if since is not None else {}
+        then = notes.effective_standing(conn, [n.seq for n in found], since, before_erasure=True) \
+            if since is not None else {}
         candidates, left = [], []
         for n in found:
             if unfixed and not _unfixed(n, graph):
@@ -762,6 +763,7 @@ def query_notes(conn, actor: Actor, *, for_model: bool, book=None, sets=("curren
             gets the sort key and the counter of each excluded note on the way."""
             for n in tombstones:
                 yield "left", {"ref": n.ref, "standing": n.standing, "seq": n.standing_seq,
+                               **({"erased": n.erased} if n.erased else {}),  # D89: its text is gone, drop your copy
                                "successor": _successor(n.seq, graph)}, (LEFT, n.seq)
             for n in candidates:
                 if items_after is not None and key(n) <= items_after:
@@ -808,8 +810,8 @@ def query_notes(conn, actor: Actor, *, for_model: bool, book=None, sets=("curren
 
 def _changed(conn, seqs, since: int, w: int, read: set) -> dict:
     """{note seq: True} for notes with a memory event in (since, w], plus "standing": the notes with a Standing
-    event there (§9.5: written, linked, a Standing event, a recurrence, or an outcome). A link counts only from the
-    authorized graph: the caller may read both of its ends now."""
+    event there, or that an erasure (D89) redacted there (§9.5: written, linked, a Standing event, a recurrence, an
+    outcome, an erasure). A link counts only from the authorized graph: the caller may read both of its ends now."""
     if not seqs:
         return {"standing": set()}
     p = {"s": list(seqs), "a": since, "w": w, "b": sorted(o.removeprefix("book:") for o in read)}
@@ -824,10 +826,11 @@ def _changed(conn, seqs, since: int, w: int, read: set) -> dict:
         UNION SELECT note_seq FROM outcome WHERE note_seq = ANY(%(s)s) AND seq > %(a)s AND seq <= %(w)s
         UNION SELECT note_seq FROM origin_confirmation WHERE note_seq = ANY(%(s)s) AND seq > %(a)s AND seq <= %(w)s
         UNION SELECT c.note_seq FROM origin_withdrawal x JOIN origin_confirmation c ON c.seq = x.confirmation
-               WHERE c.note_seq = ANY(%(s)s) AND x.seq > %(a)s AND x.seq <= %(w)s""", p)}
+               WHERE c.note_seq = ANY(%(s)s) AND x.seq > %(a)s AND x.seq <= %(w)s
+        UNION SELECT seq FROM note WHERE seq = ANY(%(s)s) AND erasure > %(a)s AND erasure <= %(w)s""", p)}
     out["standing"] = {r[0] for r in conn.execute(
-        "SELECT DISTINCT note_seq FROM standing_event WHERE note_seq = ANY(%(s)s) AND seq > %(a)s AND seq <= %(w)s",
-        p)}
+        "SELECT note_seq FROM standing_event WHERE note_seq = ANY(%(s)s) AND seq > %(a)s AND seq <= %(w)s "
+        "UNION SELECT seq FROM note WHERE seq = ANY(%(s)s) AND erasure > %(a)s AND erasure <= %(w)s", p)}  # D89: it left
     return out
 
 

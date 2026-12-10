@@ -579,19 +579,6 @@ def test_kept_runbook_feedback_loses_its_note(conn, okf_dir, monkeypatch, key):
     assert residue(conn, "secret remark") == {}
 
 
-# --- notes arrive in S4 --------------------------------------------------------------------------------------------
-
-def test_a_plan_that_would_erase_a_note_is_refused_until_notes_are_supported(run_env, key):
-    env = run_env
-    authz.grant(env, f"book:{J}", "curate", BY)
-    ref = propose(env, mcp(), text="Retry loop hides timeouts", citations=[handle(env, "kitap")])["ref"]
-    scope = {"notes": [ref]}
-    before = tables_state(env)
-    with pytest.raises(ValueError, match="notes"):
-        erase(env, key, **scope)
-    assert tables_state(env) == before
-
-
 # --- the command ---------------------------------------------------------------------------------------------------
 
 def argv_of(plan, *extra, scope=None):

@@ -18,6 +18,8 @@ models: the context, the options offered, the choice, the actor, the outcome row
 - A note derived from a file with `license: unknown` (its citations and `derived_from` passages, also through its
   `derived_from` notes, `notes.unknown_licence`) is left out: derivation stays in this installation (#143, docs/11
   §5.2). The summary counts them (`licence_unknown`).
+- A note that an erasure removed (D89) has `withheld: "erased"` and `erased` (the erasure); its text, options, choice
+  and their hashes are null: the hash of the text would be the hash of the marker.
 """
 import hashlib
 from datetime import datetime, timezone
@@ -36,6 +38,7 @@ RESTRICTED_SOURCE = """EXISTS (SELECT 1 FROM book b JOIN policy_version p ON p.i
 _DECISIONS = f"""
 SELECT n.seq, n.book, n.id, n.body, n.class_key, n.scope_repo, n.scope_branch, n.scope_paths, n.observed_commit,
        n.written_at, n.options, n.choice, n.search AND j.search, n.ai_input AND j.ai_input, n.train AND j.train,
+       (SELECT e.id FROM erasure e WHERE e.seq = n.erasure),
        {RESTRICTED_SOURCE}
   FROM note n JOIN note_journal j ON j.seq = n.seq
  WHERE n.book = ANY(%s) AND n.kind = 'decision_proposal' AND n.seq <= %s
@@ -126,13 +129,14 @@ def _records(conn, actor: Actor, books: list[str]) -> tuple[list[dict], int, int
     citations, links = _context_refs(conn, seqs, w)
     records = []
     for (seq, book, note_id, body, class_key, repo, branch, paths, commit, written_at, options, choice, search,
-         ai_input, train) in rows:
+         ai_input, train, erased) in rows:
         shown = ai_input and train
         principal, behalf, client_id = writers[seq]
         origin, entered_by, confirmed_by = origin_at[seq]
         records.append({
             "ref": f"{book}@{note_id}", "book": book, "written_at": _iso(written_at), "standing": standing[seq][0],
-            "context": {"text": body if shown else None, "text_sha256": _sha(body), "class_key": class_key,
+            "context": {"text": body if shown else None, "text_sha256": None if erased else _sha(body),
+                        "class_key": class_key,
                         "scope": None if repo is None else {"repo": repo, "branch": branch, "paths": list(paths)},
                         "commit": commit, "citations": [], "links": []},
             "options": list(options) if shown and options else None, "choice": choice if shown else None,
@@ -143,7 +147,8 @@ def _records(conn, actor: Actor, books: list[str]) -> tuple[list[dict], int, int
             "outcomes": [{"task_ref": t, "result": r, "at": _iso(at), "principal": p, "on_behalf_of": b,
                           "origin": o} for t, r, at, p, b, o in outcomes.get(seq, [])],
             "ai_use": {"search": _yn(search), "ai_input": _yn(ai_input), "train": _yn(train)},
-            "withheld": None if shown else WITHHELD,
+            "withheld": notesquery.ERASED if erased else None if shown else WITHHELD,
+            **({"erased": erased} if erased else {}),
             "_standing_seq": standing[seq][1], "_seq": seq,
             "_citations": citations.get(seq, []), "_links": links.get(seq, [])})
     return records, w, len(found) - len(rows)
@@ -166,7 +171,8 @@ def _finish(conn, final, data):
                     + [link["ref"] for link in r["context"]["links"] if not notesquery.is_note_ref(link["ref"])])
         r["ai_use"], withheld = now[seq]
         if withheld:
-            r["context"]["text"], r["options"], r["choice"], r["withheld"] = None, None, None, withheld
+            r["context"]["text"], r["options"], r["choice"] = None, None, None
+            r["withheld"] = notesquery.ERASED if r.get("erased") else withheld  # the erasure comes first (D89)
     states = _passage_states(conn, {h for hs in kept for h in hs})
     for r, hs in zip(records, kept):
         r["context"]["passages"] = {h: states[h] for h in hs}

@@ -383,22 +383,26 @@ def _passages_exist(conn, cites) -> None:
             raise NotFound(f"no such passage: {c.handle}")
 
 
-def effective_standing(conn, seqs, w: int) -> dict:
+def effective_standing(conn, seqs, w: int, *, before_erasure: bool = False) -> dict:
     """{seq: (value, event seq)}: the latest Standing event with seq <= w, else ("pending", None) (§4.2). A note that
     an erasure (D89) redacted is ("retired", its last event): its parts are gone, so nothing can sign it or
-    fall back to pending, and no new Standing value exists. An approval
+    fall back to pending, and no new Standing value exists. With `before_erasure`, a note that an erasure after `w`
+    redacted keeps the value that its events gave at `w` (what a reader had then; `since` needs it to see what left).
+    An approval
     that a person signed on the phone (an act event) counts only while the note's stored parts give the signed id
     (canonical.py, Astra review #19): an approval of other parts is not an approval of these, so the note is
     ("pending", that event)."""
-    rows = conn.execute("SELECT s.seq, e.value, e.seq, e.act, n.erasure IS NOT NULL "
+    rows = conn.execute("SELECT s.seq, e.value, e.seq, e.act, n.erasure "
                         "FROM unnest(%s::bigint[]) AS s(seq) "
                         "LEFT JOIN LATERAL (SELECT value, seq, act FROM standing_event WHERE note_seq = s.seq "
                         "AND seq <= %s ORDER BY seq DESC LIMIT 1) e ON true "
                         "LEFT JOIN note n ON n.seq = s.seq", (list(seqs), w)).fetchall()
-    signed = {seq for seq, value, _, act, gone in rows if value == "approved" and act is not None and not gone}
+    signed = {seq for seq, value, _, act, redacted in rows
+              if value == "approved" and act is not None and redacted is None}
     whole = canonical.intact(conn, signed)
-    return {seq: ("retired" if gone else "pending" if value is None or (seq in signed and seq not in whole)
-                  else value, event) for seq, value, event, _, gone in rows}
+    return {seq: ("retired" if redacted is not None and not (before_erasure and redacted > w)
+                  else "pending" if value is None or (seq in signed and seq not in whole) else value, event)
+            for seq, value, event, _, redacted in rows}
 
 
 _COMPONENTS = """
@@ -488,13 +492,20 @@ def _same_request(prior, draft: Draft) -> None:
         raise ids.IdempotencyConflict("idempotency_key reused with another request")
 
 
+def _targets_exist(conn, draft: Draft) -> dict:
+    """{(book, id): …} of the notes that the draft links, and a check that they and every passage that it cites or
+    links exist and are not erased. NotFound otherwise."""
+    note_targets = [t for _, t in draft.links if t[0] == "note"]
+    found = _notes(conn, note_targets) if note_targets else {}
+    _passages_exist(conn, [c for _, c in draft.passages] + [t[1] for _, t in draft.links if t[0] == "passage"])
+    return found
+
+
 def _derive(conn, draft: Draft) -> tuple[bool, bool, bool, list[str], dict]:
     """Step 6 (database only): the note's search, ai_input, train (§21.3) and source_books from its dependencies
     (passage citations and derived_from targets), and the seq of every linked note. Every target must exist."""
     j_search, j_ai, j_train = _journal(conn, draft.book)
-    note_targets = [t for _, t in draft.links if t[0] == "note"]
-    found = _notes(conn, note_targets) if note_targets else {}
-    _passages_exist(conn, [c for _, c in draft.passages] + [t[1] for _, t in draft.links if t[0] == "passage"])
+    found = _targets_exist(conn, draft)
     rights = kstd.Rights(conn)
     allow_search, allow_ai, allow_train, books = j_search, j_ai, j_train, {draft.book}
     dependencies = [c for _, c in draft.passages] + [t[1] for k, t in draft.links
@@ -793,6 +804,7 @@ def propose(conn, actor: Actor, args: dict, embedder: llmdap.Routed | None = Non
             write_seq, seq, status, origin, origin_notice = again[0], again[1], "created" if again[2] else "existing", \
                 again[4], again[5]
         else:
+            _targets_exist(conn, draft)  # under the lock: an erasure that committed after step 6 is seen (D89)
             _check_limit(conn, actor)
             row = conn.execute("SELECT seq FROM note WHERE book = %s AND id = %s", (draft.book, draft.id)).fetchone()
             seq = row[0] if row else _insert_note(conn, draft, allow_search, allow_ai, allow_train, books)

@@ -162,7 +162,9 @@ kutuphane decisions export agent:adc --out decisions.jsonl --book adc-memory
 ```
 
 Each line is one decision with its Standing, context, options, choice, writer and outcomes. The text, options and
-choice are present only when the note allows `ai_input` and `train`; else `withheld` gives the reason. Private
+choice are present only when the note allows `ai_input` and `train`; else `withheld` gives the reason. A note that a
+legal erasure removed has `withheld: "erased"` and `erased: "er_…"`, and no text, options, choice or text hashes; the
+same holds for `journal export` (and `note import` refuses such a record). Private
 journal notes (step 12) are not in the export ([operations.md](operations.md), section 8).
 
 ## 9. Curation and rollback (people)

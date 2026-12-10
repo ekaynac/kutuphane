@@ -36,7 +36,7 @@ from .gate import Actor
 
 FIELDS = ("id", "kind", "text", "standing", "role", "window", "scope", "commit", "origin", "created_at",
           "updated_at", "citations", "links", "class_key", "decision", "applies_to",
-          "standing_history", "writers", "outcomes", "ai_use", "withheld")  # the last five: `journal export`
+          "standing_history", "writers", "outcomes", "ai_use", "withheld", "erased")  # the last six: `journal export`
 EXPORTED = {"standing_history": ("value", "set_by", "reason", "at"),  # validated, never stored (the file keeps them)
             "writers": ("principal", "on_behalf_of", "channel", "client_id", "origin", "at"),
             "outcomes": ("task_ref", "result", "at", "principal", "on_behalf_of", "origin")}
