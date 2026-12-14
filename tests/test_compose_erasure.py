@@ -40,7 +40,8 @@ def test_the_file_mounts_the_key_read_only_and_one_writable_folder(stack, paths)
     assert key["type"] == folder["type"] == "bind"
     assert key["source"] == paths["KUTUPHANE_SIGNING_KEY_FILE"] and key["read_only"] is True
     assert folder["source"] == paths["KUTUPHANE_ERASURE_DIR"] and not folder.get("read_only")
-    assert key["bind"]["create_host_path"] is False and folder["bind"]["create_host_path"] is False
+    # no host path is created (some compose versions leave the false value out of the rendered config)
+    assert not key.get("bind", {}).get("create_host_path") and not folder.get("bind", {}).get("create_host_path")
     assert pub["read_only"] is True  # the root filesystem stays read-only
 
 
