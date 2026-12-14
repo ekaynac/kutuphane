@@ -668,7 +668,9 @@ set -a; . ./.env; set +a
 7. Do the actions that `changelog.md` names, for example a re-ingest or a re-index.
 
 Use the same `-f` options and project name as at the install ([Shared host](#shared-host), the
-[no-models variant](#variants)).
+[no-models variant](#variants)). With legal erasure in the publisher, keep `compose.erasure.yaml` in `COMPOSE_FILE`
+and its two paths in `.env`; a command that names its own `-f` options must name it too
+([operations.md](operations.md#erasure-in-the-compose-publisher)).
 
 ## Rollback
 
