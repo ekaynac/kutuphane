@@ -2,8 +2,9 @@
 the external erasure list, in both stacks; without the file the publisher is unchanged. `docker compose config`
 level; skipped only without docker compose."""
 import pytest
+import yaml
 
-from test_compose_nomodels import _compose_available, _config
+from test_compose_nomodels import ROOT, _compose_available, _config
 
 pytestmark = pytest.mark.skipif(not _compose_available(), reason="needs docker compose")
 STACKS = ("compose.yaml", "deploy/compose.full.yaml")
@@ -40,9 +41,18 @@ def test_the_file_mounts_the_key_read_only_and_one_writable_folder(stack, paths)
     assert key["type"] == folder["type"] == "bind"
     assert key["source"] == paths["KUTUPHANE_SIGNING_KEY_FILE"] and key["read_only"] is True
     assert folder["source"] == paths["KUTUPHANE_ERASURE_DIR"] and not folder.get("read_only")
-    # no host path is created (some compose versions leave the false value out of the rendered config)
-    assert not key.get("bind", {}).get("create_host_path") and not folder.get("bind", {}).get("create_host_path")
+    for mount in (key, folder):  # a rendered value, where this compose version prints one, is false
+        assert (mount.get("bind") or {}).get("create_host_path", False) is False
     assert pub["read_only"] is True  # the root filesystem stays read-only
+
+
+def test_no_bind_source_is_ever_created():
+    """Without `create_host_path: false` Compose v5 creates a missing source folder (checked by hand on v5.2.0: the
+    mutant made the folder; the shipped file gets `bind source path does not exist`). Some Compose versions leave a
+    false value out of `config`, so the rendered config cannot show a removed line: the file must declare it."""
+    mounts = yaml.safe_load((ROOT / "compose.erasure.yaml").read_text(encoding="utf-8"))["services"]["publisher"]["volumes"]
+    assert len(mounts) == 2
+    assert all(m["type"] == "bind" and m["bind"]["create_host_path"] is False for m in mounts)
 
 
 @pytest.mark.parametrize("missing", ["KUTUPHANE_SIGNING_KEY_FILE", "KUTUPHANE_ERASURE_DIR"])
