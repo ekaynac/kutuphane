@@ -8,6 +8,12 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+### New: erasure in the compose publisher (#287)
+
+- `compose.erasure.yaml` gives the `publisher` service the installation signing key (read-only) and one writable folder for the external list of `erase run --append-to`. Set `KUTUPHANE_SIGNING_KEY_FILE` and `KUTUPHANE_ERASURE_DIR` in `.env` and add the file to `COMPOSE_FILE`. The root filesystem stays read-only. Without the file, the rendered configuration does not change. See [operations.md](operations.md#erasure-in-the-compose-publisher).
+- No action for an install that does not erase. No consumer change: no MCP tool, route, result or error text changes.
+- Docs: [security.md](security.md) no longer says that this version has no erase command.
+
 ## v1.1.0 (2026-12-10)
 
 A minor release for v1.0.2: images `ghcr.io/ekaynac/kutuphane:v1.1.0` and `ghcr.io/ekaynac/kutuphane-models:v1.1.0`. Install and upgrade as [install.md](install.md) shows. It has two additive migrations (055 and 056) and no change to the compose files or `deploy/nginx.conf`. There are no breaking changes.

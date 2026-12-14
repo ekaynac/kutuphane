@@ -1,0 +1,22 @@
+# Legal erasure in the publisher container (#287). Add this file to the compose file of your stack, in .env:
+# `COMPOSE_FILE=compose.yaml:compose.erasure.yaml` or `COMPOSE_FILE=deploy/compose.full.yaml:compose.erasure.yaml`
+# (with an outside LLMDAP: add deploy/compose.external-llmdap.yaml before it). Without this file nothing changes.
+# It mounts the installation signing key (KUTUPHANE_SIGNING_KEY_FILE) read-only and sets KUTUPHANE_SIGNING_KEY to it,
+# and mounts one folder (KUTUPHANE_ERASURE_DIR) writable for the external list of `erase run --append-to`. The root
+# filesystem stays read-only. Give absolute host paths, outside the checkout and outside the backup folder; the
+# container user (uid 10001) must own both, the key mode 600, the folder mode 700. A missing path is an error: no
+# folder is created (docs/guide/operations.md, "Erasure in the compose publisher").
+services:
+  publisher:
+    environment:
+      KUTUPHANE_SIGNING_KEY: /run/kutuphane/signing-key.pem
+    volumes:
+      - type: bind
+        source: ${KUTUPHANE_SIGNING_KEY_FILE:?set KUTUPHANE_SIGNING_KEY_FILE to the absolute path of the installation signing key}
+        target: /run/kutuphane/signing-key.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KUTUPHANE_ERASURE_DIR:?set KUTUPHANE_ERASURE_DIR to the absolute path of the folder for the external erasure list}
+        target: /var/lib/kutuphane/erasure
+        bind: {create_host_path: false}

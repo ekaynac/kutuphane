@@ -87,7 +87,9 @@ All `KUTUPHANE_*` variables of the code, the compose files (`compose.yaml`, `dep
 | `KUTUPHANE_NOTE_DUP_SIMILARITY` | `0.90` | Similarity threshold for duplicate note candidates. |
 | `KUTUPHANE_REPO_ROOTS` | compose: `/srv/repos` | Absolute directories, `:`-separated, that can hold code mirrors. |
 | `KUTUPHANE_REPO_DIR` | `./deploy/repos` | Compose: host directory mounted read-only at `/srv/repos`. |
-| `KUTUPHANE_SIGNING_KEY` | none | This installation's Ed25519 package signing key (`export`). |
+| `KUTUPHANE_SIGNING_KEY` | none | This installation's Ed25519 package signing key (`export`, `erase run`, `erase reapply`). |
+| `KUTUPHANE_SIGNING_KEY_FILE` | none | Compose, with `compose.erasure.yaml` only: host path of that key, mounted read-only in `publisher`. |
+| `KUTUPHANE_ERASURE_DIR` | none | Compose, with `compose.erasure.yaml` only: host folder for the external erasure list, writable in `publisher`. |
 | `KUTUPHANE_SKILLSPECTOR_BIN` | none | Installed SkillSpector. Without it, skills are not scanned. |
 | `KUTUPHANE_SKILLSPECTOR_ALLOW_VERSION` | none | One SkillSpector version allowed in place of the tested one. |
 | `KUTUPHANE_SKILLSPECTOR_TIMEOUT` | `120` | Seconds per SkillSpector call. A timeout is a failed scan, which blocks. |
@@ -1298,12 +1300,48 @@ erasure record (a version from before D89): it serves an empty passage as if it 
 That includes a version from before slice S2 (migration 056), which does not refuse a blob, a passage or a note that
 re-enters after an erasure. Do not restore a backup from before an erasure without applying the erasure again (below).
 
+#### Erasure in the compose publisher
+
+The `publisher` service runs the owner commands of a compose install, but its root filesystem is read-only and it has
+no key. `compose.erasure.yaml` (#287) adds the two things that `erase run` and `erase reapply` need, and nothing else:
+
+- the installation signing key, read-only, at `/run/kutuphane/signing-key.pem` (`KUTUPHANE_SIGNING_KEY` is set to it);
+- one writable folder for the external list, at `/var/lib/kutuphane/erasure`.
+
+1. Put the key and the folder outside the checkout, outside the database dumps and outside the backup folder. The
+   container user (uid 10001) must own both: the key mode 600, the folder mode 700. With rootless Docker or user
+   namespaces, use the host uid that 10001 maps to.
+2. In `.env`, set the absolute host paths and add the file to the compose file of your stack (full stack:
+   `deploy/compose.full.yaml:compose.erasure.yaml`; with an outside LLMDAP, add `deploy/compose.external-llmdap.yaml`
+   before it):
+
+   ```sh
+   COMPOSE_FILE=compose.yaml:compose.erasure.yaml
+   KUTUPHANE_SIGNING_KEY_FILE=/srv/kutuphane-keys/installation-key.pem
+   KUTUPHANE_ERASURE_DIR=/srv/kutuphane-erasure
+   ```
+
+   A missing setting stops every compose command with a message that names it. A path that does not exist is an
+   error: compose creates no folder.
+3. Recreate the publisher: `docker compose --profile publisher up -d publisher`.
+4. Run the commands in it, with the list in the mounted folder:
+
+   ```sh
+   docker compose --profile publisher exec publisher kutuphane erase run --by user:ayse \
+       --file <book>/<path>@<content_id> --plan <plan_digest> --basis kvkk_m7 --request-ref TICKET-123 \
+       --append-to /var/lib/kutuphane/erasure/erasures.jsonl
+   ```
+
+Without `compose.erasure.yaml` the rendered configuration does not change. Because the settings live in `.env`, an
+upgrade that recreates the publisher keeps them.
+
 #### Backup and restore
 
 A backup keeps what was erased after it. A restore brings that content back, so the erasures must be applied again,
 and the list of them must live somewhere that the restore does not touch.
 
-- **Keep the external copy** (`erase run --append-to FILE`) outside the database, outside the backup folder and
+- **Keep the external copy** (`erase run --append-to FILE`; in compose, the folder `KUTUPHANE_ERASURE_DIR`) and the
+  installation signing key outside the database, outside the backup folder and
   outside the retention of the dumps: on another disk or host, readable only by the owner, and itself backed up
   somewhere that does not keep the erased content (the copy holds ids, hashes and counts, never content). Without it
   a restore cannot be corrected. Check it from time to time: `kutuphane erase verify --external FILE`.
