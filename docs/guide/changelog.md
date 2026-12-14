@@ -8,6 +8,10 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+## v1.1.1 (2026-12-14)
+
+A patch release for v1.1.0: images `ghcr.io/ekaynac/kutuphane:v1.1.1` and `ghcr.io/ekaynac/kutuphane-models:v1.1.1`. It adds one optional compose file and documentation. It has no migration, no change to Core code, to the existing compose files or to `deploy/nginx.conf`, and no breaking change. Upgrade as [install.md](install.md#upgrade) shows. A rollback to v1.1.0 needs no step other than the tag, and `compose.erasure.yaml` must then be removed from `COMPOSE_FILE`.
+
 ### New: erasure in the compose publisher (#287)
 
 - `compose.erasure.yaml` gives the `publisher` service the installation signing key (read-only) and one writable folder for the external list of `erase run --append-to`. Set `KUTUPHANE_SIGNING_KEY_FILE` and `KUTUPHANE_ERASURE_DIR` in `.env` and add the file to `COMPOSE_FILE`. The root filesystem stays read-only. Without the file, the rendered configuration does not change. See [operations.md](operations.md#erasure-in-the-compose-publisher).
