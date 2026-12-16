@@ -238,7 +238,9 @@ AT = "2026-12-16T00:00:00+00:00"
                                     {"after": _raw_cursor({"kitap": [AT, 0]})},
                                     {"after": _raw_cursor({"kitap": [AT, True]})},
                                     {"after": _raw_cursor({"kitap": ["2026-12-16T00:00:00", 1]})},  # no zone
-                                    {"after": _raw_cursor({"kitap": ["9999-12-31T23:00:00-15:00", 1]})}])  # past 9999
+                                    {"after": _raw_cursor({"kitap": ["9999-12-31T23:00:00-15:00", 1]})},  # past 9999
+                                    {"after": base64.urlsafe_b64encode(b"[" * 3000).decode()},  # deep nesting
+                                    {"after": "a" * 5000}])  # longer than any cursor
 def test_a_bad_limit_or_cursor_is_400(client, keys, params):
     r = client.get("/v1/feed", params=params, headers=bearer(keys))
     assert r.status_code == 400 and "error" in r.json()
@@ -275,11 +277,20 @@ def test_selecting_an_unreadable_book_is_selecting_a_missing_one(client, keys):
 def test_every_read_is_logged_also_an_empty_page_and_a_304(client, keys, conn):
     h = bearer(keys)
     _, _, poll = read_all(client, h)
-    count = lambda: conn.execute("SELECT count(*) FROM access_event WHERE action = 'read_feed'").fetchone()[0]  # noqa: E731
+    count = lambda: conn.execute("SELECT count(*) FROM access_event WHERE action = 'read_feed'").fetchone()[0]
     before = count()
     empty = client.get(poll, headers=h)
     client.get(poll, headers={**h, "If-None-Match": empty.headers["etag"]})
     assert count() == before + 4  # two readable books (kitap, the journal gunluk) in the feed, two reads
+
+
+def test_a_read_with_no_readable_book_is_logged_without_a_book(client, keys, conn):
+    h = bearer(keys, sub="mehmet")
+    empty = client.get("/v1/feed", headers=h)
+    assert entries(empty) == []
+    assert client.get("/v1/feed", headers={**h, "If-None-Match": empty.headers["etag"]}).status_code == 304
+    rows = conn.execute("SELECT principal, object, allowed, reason FROM access_event WHERE action = 'read_feed'")
+    assert rows.fetchall() == [("user:mehmet", "feed", False, "no book in the feed")] * 2
 
 
 def test_a_cursor_of_the_most_books_with_long_names_is_accepted_and_fits_a_request_line():

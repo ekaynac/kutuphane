@@ -317,7 +317,8 @@ empty page has no `next`. The feed `id` and each entry `id` contain this install
 **Polling:** follow the `next` links until a page is empty, and keep the URL of that empty page; ask for it again
 later. Each response has an `ETag` (a digest of what you see) and `Cache-Control: private, no-cache`. Send it back
 in `If-None-Match`: an unchanged page gives `304` with no body.
-Each read (also an empty page or a `304`) gives one `read_feed` event for each book of the feed in the audit log.
+Each read (also an empty page or a `304`) gives one `read_feed` event for each book of the feed in the audit log,
+or one `read_feed` event with the object `feed` when the feed has no book.
 
 **Errors:** `400` (`limit` not an integer, or out of range; `book` not 1 to 25 book slugs; more than 25 readable
 books and no `book`; `after` not a cursor of this feed), `401`, `409`

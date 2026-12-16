@@ -313,6 +313,9 @@ def op_feed(dsn, actor: Actor, public_url: str, after: str | None, limit: int = 
             obj = f"book:{book}"
             gate.log_event(conn, actor, "read_feed", obj, "read", final.decisions[obj]["read"],
                            final.policies.get(obj), None, None)
+        if not books:  # the read is still recorded; it names no book
+            gate.log_event(conn, actor, "read_feed", "feed", "read", authz.Decision(False, "no book in the feed"),
+                           None, None, None)
         for p in page:
             state[p["book"]] = (datetime.datetime.fromisoformat(p["published_at"]), p["rank"])
         return feed.atom(page, limit, after, feed.cursor(state) if page else None, public_url, selected)

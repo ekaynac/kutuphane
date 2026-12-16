@@ -19,6 +19,7 @@ from . import ids
 ATOM, NS = "http://www.w3.org/2005/Atom", "urn:kutuphane:feed:1"
 PAGE, MAX_PAGE = 50, 100
 MAX_BOOKS = 25  # books in one feed and its cursor: 25 slugs of 63 characters, as `book` and in `after`, fit 8 KiB
+MAX_CURSOR = 4096  # characters of `after`; the largest cursor that the server makes (MAX_BOOKS long slugs) is ~3.9 K
 EMPTY_UPDATED = "1970-01-01T00:00:00+00:00"  # Atom needs `updated`; a page with no entry has nothing newer
 _SLUG = re.compile(ids.SLUG)
 ET.register_namespace("", ATOM)
@@ -34,6 +35,8 @@ def cursor(state: dict) -> str:
 def parse_cursor(text: str) -> dict:
     """The `after` of a request: {book: (published_at in UTC, rank)}. Anything else is a `ValueError`."""
     try:
+        if len(text) > MAX_CURSOR:
+            raise ValueError
         state = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
         if not (isinstance(state, dict) and 1 <= len(state) <= MAX_BOOKS):
             raise ValueError
@@ -46,7 +49,7 @@ def parse_cursor(text: str) -> dict:
             if at.tzinfo is None:
                 raise ValueError
             out[book] = (at.astimezone(timezone.utc), value[1])  # UTC: any offset that Python reads is safe for SQL
-    except (ValueError, OverflowError):  # also bad base64 (binascii.Error), bad UTF-8, bad JSON, a time out of range
+    except (ValueError, OverflowError, RecursionError):  # also bad base64, UTF-8 or JSON, deep nesting, a bad time
         raise ValueError("after is not a cursor of this feed") from None
     return out
 
