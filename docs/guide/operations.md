@@ -319,7 +319,10 @@ first (a grant on a book that does not exist yet is accepted), then ingest.
 | `--deny-names` | A file of names to find as personal data. |
 | `--by` | Who publishes, default `user:<the CLI user>`. Must hold `curate` on the book. |
 
-Each `ingest` publishes a new version. `show` lists the current versions and files. Each publication records its
+Each `ingest` publishes a new version. The publications of one book are written one at a time, at the end of
+`ingest` or `approve-import`; the publication time is the server clock at that moment, and always later than the
+book's previous publication (also when the clock was set back). `show` lists the current versions and files. Each
+publication records its
 facts (#160, D85): `acceptance` (`kind`, `by`, `at`, `legacy`), and `channel` (`ingest`, or `import` for
 `approve-import` with its `--by`). `show`, `GET /v1/books`, `list_books`, the file list, search hits and
 `open_citation` show them (for a package also the signing key and sequence). `kind` is `operator_cli` for a

@@ -536,6 +536,36 @@
     },
     "status": 401
   },
+  "GET /v1/feed [bad_request]": {
+    "body": {
+      "error": "str"
+    },
+    "content_type": "application/json",
+    "error_text": {
+      "error": "limit must be an integer from 1 to 100"
+    },
+    "status": 400
+  },
+  "GET /v1/feed [ok (empty)]": {
+    "body": "non-json",
+    "content_type": "application/atom+xml",
+    "status": 200
+  },
+  "GET /v1/feed [ok]": {
+    "body": "non-json",
+    "content_type": "application/atom+xml",
+    "status": 200
+  },
+  "GET /v1/feed [unauthorized]": {
+    "body": {
+      "error": "str"
+    },
+    "content_type": "application/json",
+    "error_text": {
+      "error": "unauthenticated"
+    },
+    "status": 401
+  },
   "GET /v1/files/{book}/{content_id}/{path:path} [not_found]": {
     "body": {
       "error": "str"
@@ -1340,6 +1370,18 @@
     "body": "empty",
     "body_empty": true,
     "content_type": "application/json",
+    "status": 200
+  },
+  "HEAD /v1/feed [head_error:bad_request]": {
+    "body": "empty",
+    "body_empty": true,
+    "content_type": "application/json",
+    "status": 400
+  },
+  "HEAD /v1/feed [head_ok]": {
+    "body": "empty",
+    "body_empty": true,
+    "content_type": "application/atom+xml",
     "status": 200
   },
   "HEAD /v1/files/{book}/{content_id}/{path:path} [head_error:not_found]": {

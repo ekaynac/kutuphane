@@ -8,6 +8,21 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+### New: a feed of book publications (#293)
+
+- `GET /v1/feed` is an Atom feed of the publications of the books that the token may read, oldest first, with no
+  file text: the book, the version, who accepted it, and when. Follow the `next` links until a page is empty, keep
+  that URL, and poll it with `If-None-Match` (`304` when nothing is new). A book that the token may not read changes
+  nothing in the feed. One feed covers at most 25 books; select them with `book` when the token may read more.
+  See [http-api.md](http-api.md#74-get-v1feed). This is the first step of the feed and subscription model between
+  installations (D90).
+- The publication time (`published_at`, `acceptance.at`) of a new publication is now the time when it is written at
+  the end of `ingest` or `approve-import`, not the start of its transaction, and it is always later than the book's
+  previous publication. The feed cursor keeps the last entry per book, so a feed reader never misses a publication
+  that commits later. The times of earlier publications do not change.
+- No migration and no new setting. No existing tool, route, result key or error text changes; only the value of the
+  publication time of new publications, as above.
+
 ## v1.1.1 (2026-12-14)
 
 A patch release for v1.1.0: images `ghcr.io/ekaynac/kutuphane:v1.1.1` and `ghcr.io/ekaynac/kutuphane-models:v1.1.1`. It adds one optional compose file and documentation. It has no migration, no change to Core code, to the existing compose files or to `deploy/nginx.conf`, and no breaking change. Upgrade as [install.md](install.md#upgrade) shows. A rollback to v1.1.0 needs no step other than the tag, and `compose.erasure.yaml` must then be removed from `COMPOSE_FILE`.

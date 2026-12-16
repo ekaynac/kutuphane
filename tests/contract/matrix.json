@@ -65,6 +65,14 @@
       "ok": "run",
       "unauthorized": "run"
     },
+    "GET /v1/feed": {
+      "bad_request": "run",
+      "head_error": "run",
+      "head_ok": "run",
+      "not_found": "no such failure: a book the caller may not read is left out of the feed",
+      "ok": "run",
+      "unauthorized": "run"
+    },
     "GET /v1/files/{book}/{content_id}/{path:path}": {
       "bad_request": "every part is an opaque path part: any unknown value is a not found",
       "head_error": "run",

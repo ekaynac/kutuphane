@@ -98,6 +98,8 @@ HTTP = {
     "GET /v1/books": route("GET", not_found="no such failure: a book the caller may not read is left out of the "
                            "list", bad_request=BODY_FREE),
     "GET /v1/books/{book}/files": route("GET"),
+    "GET /v1/feed": route("GET", not_found="no such failure: a book the caller may not read is left out of the "
+                          "feed"),
     "POST /v1/notes": route("POST"),
     "POST /v1/notes/links": route("POST"),
     "GET /v1/notes": route("GET", not_found=EMPTY_IS_OK),

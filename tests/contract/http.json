@@ -158,6 +158,13 @@
       "GET",
       "HEAD"
     ],
+    "path": "/v1/feed"
+  },
+  {
+    "methods": [
+      "GET",
+      "HEAD"
+    ],
     "path": "/v1/files/{book}/{content_id}/{path:path}"
   },
   {

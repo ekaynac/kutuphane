@@ -292,6 +292,38 @@ page.
 
 **Errors:** `400` (`limit` not an integer, or out of range), `401`, `403`, `404` (a journal: it has no files).
 
+### 7.4 `GET /v1/feed`
+
+An Atom feed ([RFC 4287](https://www.rfc-editor.org/rfc/rfc4287)) of the publications of the books that you may read
+now, oldest first. Each publication of a book is one entry: a new version, a re-publication and an imported package.
+The feed has **no file text**. It names the book, the version and who accepted it, with the facts of the
+`publication` object of [`GET /v1/books`](#72-get-v1books). A book that you may not read has no entry and changes
+nothing in the feed: not the entries, not the cursor, not the `ETag`. There is no MCP tool for the feed.
+
+Query: `book` (optional, repeatable: the books of the feed, 1 to 25; a book that you may not read is the same as a
+book that does not exist: it has no entry), `limit` (1 to 100 entries, default 50), `after` (a cursor from a `next`
+link: for each book, the last entry that you read; you get the entries after it, and every entry of a book that is
+not in it). One feed covers at most 25 books: if you may read more and send no `book`, the answer is `400`. The
+`next` link keeps your `book` values.
+
+**`200`:** `Content-Type: application/atom+xml`. Each `entry` has `id`, `title`, `updated` and `published` (the
+publication time), `summary` (who accepted, and the kind), a link to `/v1/books/{book}/files`, and one
+`<k:publication>` element (namespace `urn:kutuphane:feed:1`) with the attributes `book`, `content_id`, `profile_id`,
+`published_at`, `channel`, `acceptance` (the kind), `accepted_by`, `legacy` (`true` or `false`), `issuer_key` and
+`sequence`. An attribute whose value is `null` in `GET /v1/books` is absent. Each page with entries has a
+`link rel="next"` to the entries after its last one ([RFC 5005](https://www.rfc-editor.org/rfc/rfc5005) paging); an
+empty page has no `next`. The feed `id` and each entry `id` contain this installation's public URL.
+
+**Polling:** follow the `next` links until a page is empty, and keep the URL of that empty page; ask for it again
+later. Each response has an `ETag` (a digest of what you see) and `Cache-Control: private, no-cache`. Send it back
+in `If-None-Match`: an unchanged page gives `304` with no body.
+Each read (also an empty page or a `304`) gives one `read_feed` event for each book of the feed in the audit log,
+or one `read_feed` event with the object `feed` when the feed has no book.
+
+**Errors:** `400` (`limit` not an integer, or out of range; `book` not 1 to 25 book slugs; more than 25 readable
+books and no `book`; `after` not a cursor of this feed), `401`, `409`
+(your rights changed while the feed was read; send the request again).
+
 ## 8. Notes (agent memory)
 
 The note rules are in [agent-memory.md](agent-memory.md). The argument limits are those of the MCP tools

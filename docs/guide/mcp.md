@@ -615,6 +615,7 @@ Excluding a kind is the consumer's selection, not a server gate: no path hides a
 | `ask_library`, `POST /v1/ask` | no (not in the citation) | yes, as search |
 | `list_books`, `GET /v1/books` | yes (`publication.acceptance`) | no |
 | `list_files`, `GET /v1/books/{book}/files` | yes | no |
+| `GET /v1/feed` (HTTP only) | yes (`acceptance` attribute) | no |
 | `open_citation`, `GET /v1/citation` (a handle of any version) | yes (`publication`) | no |
 | `read_document`, `GET /v1/files/…` | no | no |
 

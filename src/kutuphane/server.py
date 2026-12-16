@@ -14,7 +14,9 @@
 import contextlib
 import contextvars
 import dataclasses
+import datetime
 import functools
+import hashlib
 import logging
 import os
 import urllib.parse
@@ -44,8 +46,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import (answers, authz, catalog, coderepo, confirm, db, gate, handling, identity, ids, jobs, kstd, llmdap,
-               notes, notesquery, outcomes, packages, quotes, retrieval, search, skills, snippets)
+from . import (answers, authz, catalog, coderepo, confirm, db, feed, gate, handling, identity, ids, jobs, kstd,
+               llmdap, notes, notesquery, outcomes, packages, quotes, retrieval, search, skills, snippets)
 from . import health, passagemap
 from .gate import Actor
 from .ids import normalize_path
@@ -261,20 +263,62 @@ def op_file(dsn, actor: Actor, book: str, content_id: str, path: str,
 FILES_PAGE, MAX_FILES_PAGE = 100, 500
 
 
+def _readable(verdict: authz.Allowed) -> set[str]:
+    return {o.removeprefix("book:") for o in verdict.objects("read") if o.startswith("book:")}
+
+
 def op_books(dsn, actor: Actor) -> list[dict]:
     """#159: the books and journals that the caller may read now; a book it may not read is never named. Decided
     before the read and again before delivery; one `list_books` event per listed book."""
     def go(conn):
-        def readable(verdict: authz.Allowed) -> set[str]:
-            return {o.removeprefix("book:") for o in verdict.objects("read") if o.startswith("book:")}
-        rows = catalog.books(conn, readable(authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"])))
+        rows = catalog.books(conn, _readable(authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"])))
         final = authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"])
-        out = [b for b in rows if b["book"] in readable(final)]
+        out = [b for b in rows if b["book"] in _readable(final)]
         for b in out:
             obj = f"book:{b['book']}"
             gate.log_event(conn, actor, "list_books", obj, "read", final.decisions[obj]["read"],
                            final.policies.get(obj), b["content_id"], None)
         return out
+    return _run(dsn, go)
+
+
+def op_feed(dsn, actor: Actor, public_url: str, after: str | None, limit: int = feed.PAGE,
+            selected: list[str] | None = None) -> bytes:
+    """#293: one page of the publication feed (Atom) of the books that the caller may read now, or of the `selected`
+    ones among them (at most feed.MAX_BOOKS in one feed). A book it may not read leaves no trace: no entry, and
+    nothing in the cursor or the page size; selecting one is the same as selecting a missing book. Decided before
+    the read and again before delivery: when the readable books changed in between, the request is refused (409,
+    retry). One `read_feed` event per book of the feed, on every read (also an empty page or a 304)."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= feed.MAX_PAGE:
+        raise BadRequest(f"limit must be an integer from 1 to {feed.MAX_PAGE}")
+    if selected is not None and not (1 <= len(selected) <= feed.MAX_BOOKS
+                                     and all(authz.OBJECT.match(f"book:{b}") for b in selected)):
+        raise BadRequest(f"book must be 1 to {feed.MAX_BOOKS} book slugs")
+    sent = {} if after is None else feed.parse_cursor(after)
+
+    def go(conn):
+        def scope(verdict):
+            readable = _readable(verdict)
+            return readable if selected is None else readable & set(selected)
+        books = scope(authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"]))
+        if len(books) > feed.MAX_BOOKS:  # the caller's own books: it can list them, so the count tells it nothing
+            raise BadRequest(f"you may read more than {feed.MAX_BOOKS} books: "
+                             f"select at most {feed.MAX_BOOKS} with book")
+        state = {b: v for b, v in sent.items() if b in books}  # a book outside the feed takes no part
+        page = catalog.publication_log(conn, books, state, limit)
+        final = authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"])
+        if scope(final) != books:
+            raise search.SearchChanged("authorization changed during the request; retry")
+        for book in sorted(books):
+            obj = f"book:{book}"
+            gate.log_event(conn, actor, "read_feed", obj, "read", final.decisions[obj]["read"],
+                           final.policies.get(obj), None, None)
+        if not books:  # the read is still recorded; it names no book
+            gate.log_event(conn, actor, "read_feed", "feed", "read", authz.Decision(False, "no book in the feed"),
+                           None, None, None)
+        for p in page:
+            state[p["book"]] = (datetime.datetime.fromisoformat(p["published_at"]), p["rank"])
+        return feed.atom(page, limit, after, feed.cursor(state) if page else None, public_url, selected)
     return _run(dsn, go)
 
 
@@ -511,6 +555,22 @@ def create_app(*, dsn: str, verifier: identity.Verifier, bridge: llmdap.Bridge |
         return JSONResponse(await run_in_threadpool(op_book_files, dsn, actor, request.path_params["book"],
                                                     q.get("cursor"), limit))
 
+    async def h_feed(request, actor):
+        q = request.query_params
+        try:
+            limit = int(q.get("limit", feed.PAGE))
+        except ValueError:
+            raise BadRequest("limit must be an integer") from None
+        body = await run_in_threadpool(op_feed, dsn, actor, public_url, q.get("after"), limit,
+                                       q.getlist("book") or None)
+        # The ETag is a digest of what this caller sees: it changes with a new readable entry, never with another
+        # reader's books. `private`: a shared cache must not give one reader's feed to another.
+        headers = {"ETag": f'"{hashlib.sha256(body).hexdigest()[:32]}"', "Cache-Control": "private, no-cache"}
+        sent = {t.strip().removeprefix("W/") for t in request.headers.get("if-none-match", "").split(",")}
+        if headers["ETag"] in sent or "*" in sent:
+            return Response(status_code=304, headers=headers)
+        return Response(body, media_type="application/atom+xml", headers=headers)
+
     async def h_health(_request):
         return JSONResponse({"ok": True})
 
@@ -554,6 +614,7 @@ def create_app(*, dsn: str, verifier: identity.Verifier, bridge: llmdap.Bridge |
         Route("/v1/files/{book}/{content_id}/{path:path}", endpoint(h_file)),
         Route("/v1/books", endpoint(h_books)),
         Route("/v1/books/{book}/files", endpoint(h_book_files)),
+        Route("/v1/feed", endpoint(h_feed)),
         *(route for f in features if hasattr(f, "http_routes") for route in f.http_routes(deps, endpoint)),
         Mount("/", app=mcp_http_app(mcp, public_url)),  # serves /mcp and the protected-resource metadata
     ], lifespan=lifespan)
