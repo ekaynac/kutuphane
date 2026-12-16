@@ -10,9 +10,10 @@ For the terms, read [concepts.md](concepts.md).
 
 ### New: a feed of book publications (#293)
 
-- `GET /v1/feed` is an Atom feed of the publications of the books that the token may read, newest first, with no
-  file text: the book, the version, who accepted it, and when. Poll it with `If-None-Match` (`304` when nothing
-  changed); read older entries with the `next` link. A book that the token may not read changes nothing in the feed.
+- `GET /v1/feed` is an Atom feed of the publications of the books that the token may read, oldest first, with no
+  file text: the book, the version, who accepted it, and when. Follow the `next` links until a page is empty, keep
+  that URL, and poll it with `If-None-Match` (`304` when nothing is new). A book that the token may not read changes
+  nothing in the feed.
   See [http-api.md](http-api.md#74-get-v1feed). This is the first step of the feed and subscription model between
   installations (D90).
 - No migration and no new setting. No consumer change: no existing tool, route, result or error text changes.

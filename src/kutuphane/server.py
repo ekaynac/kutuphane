@@ -281,27 +281,26 @@ def op_books(dsn, actor: Actor) -> list[dict]:
     return _run(dsn, go)
 
 
-def op_feed(dsn, actor: Actor, before: str | None, limit: int = feed.PAGE) -> bytes:
+def op_feed(dsn, actor: Actor, public_url: str, after: str | None, limit: int = feed.PAGE) -> bytes:
     """#293: one page of the publication feed (Atom) of the books that the caller may read now. A book it may not read
     leaves no trace: no entry, and nothing in the cursor or the page size. Decided before the read and again before
     delivery: when the readable books changed in between, the request is refused (409, retry). One `read_feed` event
     per book on the page."""
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= feed.MAX_PAGE:
         raise BadRequest(f"limit must be an integer from 1 to {feed.MAX_PAGE}")
-    key = None if before is None else feed.parse_cursor(before)
+    key = None if after is None else feed.parse_cursor(after)
 
     def go(conn):
         books = _readable(authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"]))
-        rows = catalog.publication_log(conn, books, key, limit + 1)
+        page = catalog.publication_log(conn, books, key, limit)
         final = authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"])
         if _readable(final) != books:
             raise search.SearchChanged("authorization changed during the request; retry")
-        page = rows[:limit]
         for book in sorted({p["book"] for p in page}):
             obj = f"book:{book}"
             gate.log_event(conn, actor, "read_feed", obj, "read", final.decisions[obj]["read"],
                            final.policies.get(obj), None, None)
-        return feed.atom(page, len(rows) > limit, limit, before)
+        return feed.atom(page, limit, after, public_url)
     return _run(dsn, go)
 
 
@@ -544,7 +543,7 @@ def create_app(*, dsn: str, verifier: identity.Verifier, bridge: llmdap.Bridge |
             limit = int(q.get("limit", feed.PAGE))
         except ValueError:
             raise BadRequest("limit must be an integer") from None
-        body = await run_in_threadpool(op_feed, dsn, actor, q.get("before"), limit)
+        body = await run_in_threadpool(op_feed, dsn, actor, public_url, q.get("after"), limit)
         # The ETag is a digest of what this caller sees: it changes with a new readable entry, never with another
         # reader's books. `private`: a shared cache must not give one reader's feed to another.
         headers = {"ETag": f'"{hashlib.sha256(body).hexdigest()[:32]}"', "Cache-Control": "private, no-cache"}

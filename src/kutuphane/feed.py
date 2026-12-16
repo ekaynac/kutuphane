@@ -1,7 +1,7 @@
 """#293: the publication feed, an Atom feed (RFC 4287) of the publications of the books that the reader may read,
-newest first, a page at a time (RFC 5005 `next`). It carries no file text: an entry names the book, the version and
-who accepted it, with the same facts as the `publication` object of `GET /v1/books`. Stage 1 of the feed and
-subscription model (#239)."""
+oldest first, a page at a time after a cursor (RFC 5005 `next`). It carries no file text: an entry names the book,
+the version and who accepted it, with the same facts as the `publication` object of `GET /v1/books`. Stage 1 of the
+feed and subscription model (#239)."""
 import base64
 import hashlib
 import json
@@ -11,13 +11,13 @@ from xml.etree import ElementTree as ET
 
 ATOM, NS = "http://www.w3.org/2005/Atom", "urn:kutuphane:feed:1"
 PAGE, MAX_PAGE = 50, 100
-EMPTY_UPDATED = "1970-01-01T00:00:00+00:00"  # Atom needs `updated`; a feed with no entry has nothing newer
+EMPTY_UPDATED = "1970-01-01T00:00:00+00:00"  # Atom needs `updated`; a page with no entry has nothing newer
 ET.register_namespace("", ATOM)
 ET.register_namespace("k", NS)
 
 
-def _key(entry: dict) -> list[str]:
-    return [entry["published_at"], entry["book"], entry["content_id"], entry["profile_id"]]
+def _key(entry: dict) -> list:
+    return [entry["published_at"], entry["book"], entry["content_id"], entry["profile_id"], entry["rank"]]
 
 
 def cursor(entry: dict) -> str:
@@ -25,39 +25,44 @@ def cursor(entry: dict) -> str:
 
 
 def parse_cursor(text: str) -> tuple:
-    """The `before` of a request: (published_at, book, content_id, profile_id). Anything else is a `ValueError`."""
+    """The `after` of a request: (published_at, book, content_id, profile_id, rank). Anything else is a `ValueError`."""
     try:
         key = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
-        if not (isinstance(key, list) and len(key) == 4 and all(isinstance(k, str) for k in key)):
+        if not (isinstance(key, list) and len(key) == 5 and all(isinstance(k, str) for k in key[:4])
+                and type(key[4]) is int and key[4] >= 1):
             raise ValueError
         at = datetime.fromisoformat(key[0])
         if at.tzinfo is None:
             raise ValueError
     except ValueError:  # also bad base64 (binascii.Error), bad UTF-8 and bad JSON
-        raise ValueError("before is not a cursor of this feed") from None
+        raise ValueError("after is not a cursor of this feed") from None
     return (at, *key[1:])
 
 
-def atom(entries: list[dict], more: bool, limit: int, before: str | None) -> bytes:
-    """The feed document of one page. `more`: a next page exists (its link starts after the last entry)."""
+def atom(entries: list[dict], limit: int, after: str | None, public_url: str) -> bytes:
+    """The feed document of one page. A page with entries links `next` to the entries after its last one, so a poller
+    always has a cursor to keep; an empty page has nothing new and no `next`. `public_url` makes the feed id and the
+    entry ids unique to this installation (RFC 4287 4.2.6)."""
     def el(parent, tag, text=None, ns=ATOM, **attrs):
         e = ET.SubElement(parent, f"{{{ns}}}{tag}", {k: v for k, v in attrs.items() if v is not None})
         e.text = text
         return e
 
+    feed_id = public_url.rstrip("/") + "/v1/feed"
     root = ET.Element(f"{{{ATOM}}}feed")
-    el(root, "id", "urn:kutuphane:feed")
+    el(root, "id", feed_id)
     el(root, "title", "Kütüphane publications")
-    el(root, "updated", entries[0]["published_at"] if entries else EMPTY_UPDATED)
+    el(root, "updated", entries[-1]["published_at"] if entries else EMPTY_UPDATED)
     el(el(root, "author"), "name", "Kütüphane")
-    query = {"before": before, "limit": limit}
+    query = {"after": after, "limit": limit}
     el(root, "link", rel="self", href="/v1/feed?" + urlencode({k: v for k, v in query.items() if v is not None}))
-    if more:
-        el(root, "link", rel="next", href="/v1/feed?" + urlencode({"before": cursor(entries[-1]), "limit": limit}))
+    if entries:
+        el(root, "link", rel="next", href="/v1/feed?" + urlencode({"after": cursor(entries[-1]), "limit": limit}))
     for p in entries:
         acceptance = p["acceptance"]
         entry = el(root, "entry")
-        el(entry, "id", "urn:kutuphane:publication:" + hashlib.sha256(json.dumps(_key(p)).encode()).hexdigest())
+        el(entry, "id", "urn:kutuphane:publication:"
+           + hashlib.sha256(json.dumps([feed_id, *_key(p)]).encode()).hexdigest())
         el(entry, "title", f"{p['book']}: version {p['content_id']}")
         el(entry, "updated", p["published_at"])
         el(entry, "published", p["published_at"])

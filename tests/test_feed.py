@@ -1,14 +1,14 @@
-"""#293: `GET /v1/feed`, the Atom feed of the publications of the books that the caller may read: no file text, newest
-first, a page at a time, an ETag that only the caller's own books change."""
+"""#293: `GET /v1/feed`, the Atom feed of the publications of the books that the caller may read: no file text, oldest
+first, a page at a time after a cursor, an ETag that only the caller's own books change."""
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 
 import pytest
 
-from kutuphane import authz, feed
+from kutuphane import authz, catalog, feed
 from test_catalog_read import client, library, publish  # noqa: F401 (fixtures)
-from test_server import U, bearer, keys, verifier  # noqa: F401 (fixtures)
+from test_server import PUBLIC, U, bearer, keys, verifier  # noqa: F401 (fixtures)
 
 A = "{http://www.w3.org/2005/Atom}"
 
@@ -19,15 +19,36 @@ def entries(response) -> list[dict]:
     return [e.find(f"{{{feed.NS}}}publication").attrib for e in root.iter(f"{A}entry")]
 
 
+def atom_ids(response) -> list[str]:
+    return [e.find(f"{A}id").text for e in ET.fromstring(response.content).iter(f"{A}entry")]
+
+
 def next_link(response) -> str | None:
     links = [link.get("href") for link in ET.fromstring(response.content).iter(f"{A}link") if link.get("rel") == "next"]
     return links[0] if links else None
 
 
-def test_the_feed_shows_only_readable_books_and_another_books_version_changes_nothing(client, keys, okf_dir, conn):
+def read_all(client, h, url="/v1/feed?limit=2"):
+    seen, ids, last = [], [], None
+    while url:
+        page = client.get(url, headers=h)
+        seen, ids, last, url = seen + entries(page), ids + atom_ids(page), page, next_link(page)
+    return seen, ids, last
+
+
+def grant_and_publish(conn, okf_dir, book):
+    authz.grant(conn, f"book:{book}", "curate", "user:admin")
+    publish(conn, okf_dir, book, approved_by="user:admin")
+    authz.grant(conn, f"book:{book}", "read", U)
+
+
+def test_the_feed_is_what_the_readable_books_alone_give(client, keys, okf_dir, conn):
     h = bearer(keys)
     first = client.get("/v1/feed", headers=h)
     assert [e["book"] for e in entries(first)] == ["kitap"] and b"gizli" not in first.content
+    # The same document as a feed built from the readable book only: an unreadable book and no book are the same.
+    alone = catalog.publication_log(conn, {"kitap"}, None, feed.PAGE)
+    assert first.content == feed.atom(alone, feed.PAGE, None, PUBLIC)
     publish(conn, okf_dir, "gizli", approved_by="user:admin")  # a new version of a book the caller may not read
     again = client.get("/v1/feed", headers=h)
     assert again.content == first.content and again.headers["etag"] == first.headers["etag"]
@@ -53,42 +74,57 @@ def test_an_entry_has_the_publication_facts_of_the_book_list(client, keys, libra
     assert pub["issuer_key"] is None and pub["sequence"] is None  # absent attributes, as the entry shows
 
 
-def test_pages_give_each_entry_once_newest_first(client, keys, okf_dir, conn):
+def test_the_feed_and_entry_ids_belong_to_the_installation(conn, library):
+    rows = catalog.publication_log(conn, {"kitap"}, None, 1)
+
+    def ids(public_url):
+        root = ET.fromstring(feed.atom(rows, 1, None, public_url))
+        return [root.find(f"{A}id").text, *(e.find(f"{A}id").text for e in root.iter(f"{A}entry"))]
+    here, there = ids("https://a.example"), ids("https://b.example")
+    assert here[0] == "https://a.example/v1/feed" and not set(here) & set(there)
+
+
+def test_pages_give_each_entry_once_oldest_first(client, keys, okf_dir, conn):
     for book in ("b1", "b2", "b3", "b4"):
-        authz.grant(conn, f"book:{book}", "curate", "user:admin")
-        publish(conn, okf_dir, book, approved_by="user:admin")
-        authz.grant(conn, f"book:{book}", "read", U)
+        grant_and_publish(conn, okf_dir, book)
     h = bearer(keys)
     whole = entries(client.get("/v1/feed", headers=h))
     assert len(whole) == 5
     order = [(e["published_at"], e["book"]) for e in whole]
-    assert order == sorted(order, reverse=True)
-    seen, url = [], "/v1/feed?limit=2"
-    while url:
-        page = client.get(url, headers=h)
-        seen += entries(page)
-        url = next_link(page)
+    assert order == sorted(order)
+    seen, _, _ = read_all(client, h)
     assert seen == whole
-    before = parse_qs(urlsplit(next_link(client.get("/v1/feed?limit=2", headers=h))).query)["before"][0]
-    assert feed.parse_cursor(before)[1] == whole[1]["book"]
+    after = parse_qs(urlsplit(next_link(client.get("/v1/feed?limit=2", headers=h))).query)["after"][0]
+    assert feed.parse_cursor(after)[1] == whole[1]["book"]
 
 
-def test_an_unchanged_feed_is_304_and_a_new_readable_version_changes_the_etag(client, keys, okf_dir, conn):
+def test_two_publications_with_the_same_key_are_both_read_across_a_page_boundary(client, keys, conn):
+    columns = [c for (c,) in conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name = "
+                                          "'publication' AND table_schema = current_schema() AND column_name <> 'id'")]
+    listed = ", ".join(columns)
+    conn.execute(f"INSERT INTO publication ({listed}) SELECT {listed} FROM publication WHERE book = 'kitap'")
+    seen, ids, _ = read_all(client, bearer(keys), "/v1/feed?limit=1")
+    assert len(seen) == 2 and seen[0] == seen[1] and len(set(ids)) == 2
+
+
+def test_a_poller_gets_304_until_a_new_readable_version(client, keys, okf_dir, conn):
     h = bearer(keys)
-    etag = client.get("/v1/feed", headers=h).headers["etag"]
-    same = client.get("/v1/feed", headers={**h, "If-None-Match": etag})
-    assert same.status_code == 304 and same.content == b"" and same.headers["etag"] == etag
+    (last,) = catalog.publication_log(conn, {"kitap"}, None, 2)  # the entry that the poller read last
+    url = f"/v1/feed?after={feed.cursor(last)}"
+    empty = client.get(url, headers=h)
+    assert entries(empty) == [] and next_link(empty) is None
+    same = client.get(url, headers={**h, "If-None-Match": empty.headers["etag"]})
+    assert same.status_code == 304 and same.content == b"" and same.headers["etag"] == empty.headers["etag"]
     assert "private" in same.headers["cache-control"]
-    authz.grant(conn, "book:yeni", "curate", "user:admin")
-    publish(conn, okf_dir, "yeni", approved_by="user:admin")
-    authz.grant(conn, "book:yeni", "read", U)
-    changed = client.get("/v1/feed", headers={**h, "If-None-Match": etag})
-    assert changed.status_code == 200 and changed.headers["etag"] != etag
-    assert {e["book"] for e in entries(changed)} == {"kitap", "yeni"}
+    publish(conn, okf_dir, "gizli", approved_by="user:admin")  # not readable: the poller sees no change
+    assert client.get(url, headers={**h, "If-None-Match": empty.headers["etag"]}).status_code == 304
+    grant_and_publish(conn, okf_dir, "yeni")
+    changed = client.get(url, headers={**h, "If-None-Match": empty.headers["etag"]})
+    assert changed.status_code == 200 and [e["book"] for e in entries(changed)] == ["yeni"]
 
 
-@pytest.mark.parametrize("params", [{"limit": "0"}, {"limit": "101"}, {"limit": "x"}, {"before": "not-a-cursor"},
-                                    {"before": "WyIyMDI2LTEyLTE2Il0"}])  # a JSON list of one value
+@pytest.mark.parametrize("params", [{"limit": "0"}, {"limit": "101"}, {"limit": "x"}, {"after": "not-a-cursor"},
+                                    {"after": "WyIyMDI2LTEyLTE2Il0"}])  # a JSON list of one value
 def test_a_bad_limit_or_cursor_is_400(client, keys, params):
     r = client.get("/v1/feed", params=params, headers=bearer(keys))
     assert r.status_code == 400

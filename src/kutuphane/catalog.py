@@ -243,24 +243,26 @@ def publications(conn, keys) -> dict:
             for b, c, pf, t, ch, by, kind, legacy, key, seq in rows}
 
 
-def publication_log(conn, slugs, before: tuple | None, limit: int) -> list[dict]:
-    """#293: up to `limit` publications of the books `slugs`, newest first, each with the facts of that publication
-    (the keys of `publications`, and `book`, `profile_id`). `before`: the (published_at, book, content_id, profile_id)
-    of the last entry of the previous page. The order uses only these columns, never the row id: the id would show
-    how many publications of other books came between two entries."""
-    at, book, content, profile = before or (None, None, None, None)
+def publication_log(conn, slugs, after: tuple | None, limit: int) -> list[dict]:
+    """#293: up to `limit` publications of the books `slugs`, oldest first, each with the facts of that publication
+    (the keys of `publications`, and `book`, `profile_id`, `rank`). `after`: the (published_at, book, content_id,
+    profile_id, rank) of the last entry already read. `rank` numbers the publications that share the other four
+    values (one statement can publish a version twice). The order never uses the row id: the id would show how many
+    publications of other books came between two entries."""
+    at, book, content, profile, rank = after or (None, None, None, None, None)
     rows = conn.execute(
-        "SELECT p.book, p.content_id, p.profile_id, p.published_at, p.channel, p.approved_by, p.acceptance, "
-        "p.acceptance_legacy, i.issuer, i.sequence FROM publication p "
-        "LEFT JOIN package_import i ON i.id = p.package_import WHERE p.book = ANY(%s) "
-        "AND (%s::timestamptz IS NULL OR (p.published_at, p.book COLLATE \"C\", p.content_id COLLATE \"C\", "
-        "p.profile_id COLLATE \"C\") < (%s::timestamptz, %s, %s, %s)) "
-        "ORDER BY p.published_at DESC, p.book COLLATE \"C\" DESC, p.content_id COLLATE \"C\" DESC, "
-        "p.profile_id COLLATE \"C\" DESC LIMIT %s",
-        (list(slugs), at, at, book, content, profile, limit))
-    return [{"book": b, "content_id": c, "profile_id": pf, "published_at": t.isoformat(), "channel": ch,
+        "SELECT p.book, p.content_id, p.profile_id, p.published_at, p.rank, p.channel, p.approved_by, p.acceptance, "
+        "p.acceptance_legacy, i.issuer, i.sequence FROM (SELECT *, row_number() OVER (PARTITION BY book, content_id, "
+        "profile_id, published_at ORDER BY id) AS rank FROM publication WHERE book = ANY(%s)) p "
+        "LEFT JOIN package_import i ON i.id = p.package_import "
+        "WHERE %s::timestamptz IS NULL OR (p.published_at, p.book COLLATE \"C\", p.content_id COLLATE \"C\", "
+        "p.profile_id COLLATE \"C\", p.rank) > (%s::timestamptz, %s, %s, %s, %s) "
+        "ORDER BY p.published_at, p.book COLLATE \"C\", p.content_id COLLATE \"C\", p.profile_id COLLATE \"C\", "
+        "p.rank LIMIT %s",
+        (list(slugs), at, at, book, content, profile, rank, limit))
+    return [{"book": b, "content_id": c, "profile_id": pf, "published_at": t.isoformat(), "rank": n, "channel": ch,
              "acceptance": _acceptance(kind, by, t, legacy), "issuer_key": key, "sequence": seq}
-            for b, c, pf, t, ch, by, kind, legacy, key, seq in rows]
+            for b, c, pf, t, n, ch, by, kind, legacy, key, seq in rows]
 
 
 def books(conn, slugs) -> list[dict]:

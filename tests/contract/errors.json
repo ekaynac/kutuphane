@@ -276,7 +276,7 @@
       "\"book must be a book slug\""
     ],
     "feed.py": [
-      "\"before is not a cursor of this feed\""
+      "\"after is not a cursor of this feed\""
     ],
     "gate.py": [
       "\"guard_many needs at least one object\"",
