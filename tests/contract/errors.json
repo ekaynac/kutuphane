@@ -22,6 +22,9 @@
     "decisions.ACTION": "export_decisions",
     "decisions.RESTRICTED_SOURCE": "EXISTS (SELECT 1 FROM book b JOIN policy_version p ON p.id = b.current_policy\n                WHERE b.slug = ANY(n.source_books) AND p.doc->>'sensitivity' = 'restricted')",
     "decisions.WITHHELD": "rights do not allow AI training (ai_input and train)",
+    "feed.ATOM": "http://www.w3.org/2005/Atom",
+    "feed.EMPTY_UPDATED": "1970-01-01T00:00:00+00:00",
+    "feed.NS": "urn:kutuphane:feed:1",
     "gate.ERASED": "not found: erased",
     "gate.SKILL_BLOCKED": "skill blocked by a scan (D71); only a curator clears it",
     "gate.SKILL_WITHHELD": "derived from a skill blocked by a scan (D71); only a curator clears it",
@@ -271,6 +274,9 @@
     "decisions.py": [
       "\"a source book became restricted during the export: nothing was exported, run it again\"",
       "\"book must be a book slug\""
+    ],
+    "feed.py": [
+      "\"before is not a cursor of this feed\""
     ],
     "gate.py": [
       "\"guard_many needs at least one object\"",
@@ -613,6 +619,7 @@
     "server.py": [
       "\"JSON body required\"",
       "\"JSON object required\"",
+      "\"authorization changed during the request; retry\"",
       "\"background must be true or false\"",
       "\"bearer token required\"",
       "\"current_only must be true or false\"",
@@ -629,6 +636,7 @@
       "f\"database needs migrations ({', '.join(waiting)}): run `kutuphane migrate`\"",
       "f\"issuer {verifier.issuer!r} would be advertised as {str(auth.issuer_url)!r}: \" \"write KUTUPHANE_OIDC_ISSUER exactly as the IdP's tokens carry it, in that normal form\"",
       "f\"limit must be an integer from 1 to {MAX_FILES_PAGE}\"",
+      "f\"limit must be an integer from 1 to {feed.MAX_PAGE}\"",
       "f\"server not configured: set {', '.join(missing)}\"",
       "f\"{book}: no content version\"",
       "f\"{norm}: its rights do not allow AI input\"",

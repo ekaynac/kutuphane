@@ -687,6 +687,10 @@ def http_results(ctx: Context) -> dict:
         call("GET", "/v1/books/{book}/files", "not_found", "/v1/books/gizli/files", "forbidden", head=True)
         call("GET", "/v1/books/{book}/files", "bad_request", files, params={"limit": 0}, head=True)
         unauthorized("GET", "/v1/books/{book}/files", files)
+        call("GET", "/v1/feed", "ok", "/v1/feed", head=True)
+        call("GET", "/v1/feed", "ok", "/v1/feed", "empty", headers=outsider)
+        call("GET", "/v1/feed", "bad_request", "/v1/feed", params={"limit": 0}, head=True)
+        unauthorized("GET", "/v1/feed", "/v1/feed")
         file_route = "/v1/files/{book}/{content_id}/{path:path}"
         call("GET", file_route, "ok", f"/v1/files/{BOOK}/{content_id}/index.md", head=True)
         call("GET", file_route, "not_found", f"/v1/files/{BOOK}/{content_id}/yok.md", head=True)

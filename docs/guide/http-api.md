@@ -292,6 +292,30 @@ page.
 
 **Errors:** `400` (`limit` not an integer, or out of range), `401`, `403`, `404` (a journal: it has no files).
 
+### 7.4 `GET /v1/feed`
+
+An Atom feed ([RFC 4287](https://www.rfc-editor.org/rfc/rfc4287)) of the publications of the books that you may read
+now, newest first. Each publication of a book is one entry: a new version, a re-publication and an imported package.
+The feed has **no file text**. It names the book, the version and who accepted it, with the facts of the
+`publication` object of [`GET /v1/books`](#72-get-v1books). A book that you may not read has no entry and changes
+nothing in the feed: not the entries, not the cursor, not the `ETag`. There is no MCP tool for the feed.
+
+Query: `limit` (1 to 100 entries, default 50), `before` (from the `next` link of the previous page).
+
+**`200`:** `Content-Type: application/atom+xml`. Each `entry` has `id`, `title`, `updated` and `published` (the
+publication time), `summary` (who accepted, and the kind), a link to `/v1/books/{book}/files`, and one
+`<k:publication>` element (namespace `urn:kutuphane:feed:1`) with the attributes `book`, `content_id`, `profile_id`,
+`published_at`, `channel`, `acceptance` (the kind), `accepted_by`, `legacy` (`true` or `false`), `issuer_key` and
+`sequence`. An attribute whose value is `null` in `GET /v1/books` is absent. A `link rel="next"` is present when an
+older page exists ([RFC 5005](https://www.rfc-editor.org/rfc/rfc5005) paging).
+
+**Polling:** each response has an `ETag` (a digest of what you see) and `Cache-Control: private, no-cache`. Send it
+back in `If-None-Match`: an unchanged feed gives `304` with no body. To read all that is new, read pages until you
+reach an entry that you already have. Each book on the page gets one `read_feed` event in the audit log.
+
+**Errors:** `400` (`limit` not an integer, or out of range; `before` not a cursor of this feed), `401`, `409`
+(your rights changed while the feed was read; send the request again).
+
 ## 8. Notes (agent memory)
 
 The note rules are in [agent-memory.md](agent-memory.md). The argument limits are those of the MCP tools
