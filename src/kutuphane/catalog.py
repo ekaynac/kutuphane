@@ -189,9 +189,12 @@ def publish(conn, *, book: str, title: str, files: list[SourceFile], policy: dic
         conn.execute("UPDATE book SET title = %s, current_content = %s, current_profile = %s, current_policy = %s, "
                      "updated_at = now() WHERE slug = %s", (title, content_id, profile_id, policy_id, book))
         mapped = passagemap.map_book(conn, book)  # #140: cited and linked passages of earlier versions follow to it
+        # #293: one lock held to commit, and the time taken under it: publications become visible in the order of
+        # `published_at`, so a feed reader's cursor never passes a publication that commits later.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('kutuphane-publication', 0))")
         conn.execute("INSERT INTO publication (book, content_id, profile_id, policy_id, accepted_findings, "
-                     "data_findings, approved_by, channel, package_import, acceptance, use_policy, act) "
-                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                     "data_findings, approved_by, channel, package_import, acceptance, use_policy, act, published_at) "
+                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())",
                      (book, content_id, profile_id, policy_id, Jsonb(accepted), Jsonb(found), approved_by, channel,
                       package_import, acceptance, use_policy, act))
     return Published(book, content_id, profile_id, policy_id, new_content=current[0] != content_id,

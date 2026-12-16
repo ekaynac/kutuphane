@@ -1,13 +1,16 @@
 """#293: `GET /v1/feed`, the Atom feed of the publications of the books that the caller may read: no file text, oldest
 first, a page at a time after a cursor, an ETag that only the caller's own books change."""
+import os
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 
 import pytest
+from starlette.testclient import TestClient
 
-from kutuphane import authz, catalog, feed
+from kutuphane import authz, catalog, feed, server
 from test_catalog_read import client, library, publish  # noqa: F401 (fixtures)
+from test_kstd import write_manifest
 from test_server import PUBLIC, U, bearer, keys, verifier  # noqa: F401 (fixtures)
 
 A = "{http://www.w3.org/2005/Atom}"
@@ -29,11 +32,14 @@ def next_link(response) -> str | None:
 
 
 def read_all(client, h, url="/v1/feed?limit=2"):
-    seen, ids, last = [], [], None
-    while url:
+    """Every entry after `url`, their Atom ids, and the URL of the last (empty) page: the one a poller keeps."""
+    seen, ids = [], []
+    while True:
         page = client.get(url, headers=h)
-        seen, ids, last, url = seen + entries(page), ids + atom_ids(page), page, next_link(page)
-    return seen, ids, last
+        seen, ids, following = seen + entries(page), ids + atom_ids(page), next_link(page)
+        if following is None:
+            return seen, ids, url
+        url = following
 
 
 def grant_and_publish(conn, okf_dir, book):
@@ -46,15 +52,61 @@ def test_the_feed_is_what_the_readable_books_alone_give(client, keys, okf_dir, c
     h = bearer(keys)
     first = client.get("/v1/feed", headers=h)
     assert [e["book"] for e in entries(first)] == ["kitap"] and b"gizli" not in first.content
-    # The same document as a feed built from the readable book only: an unreadable book and no book are the same.
-    alone = catalog.publication_log(conn, {"kitap"}, None, feed.PAGE)
-    assert first.content == feed.atom(alone, feed.PAGE, None, PUBLIC)
     publish(conn, okf_dir, "gizli", approved_by="user:admin")  # a new version of a book the caller may not read
     again = client.get("/v1/feed", headers=h)
     assert again.content == first.content and again.headers["etag"] == first.headers["etag"]
     events = conn.execute("SELECT DISTINCT object FROM access_event WHERE action = 'read_feed'").fetchall()
     assert events == [("book:kitap",)]
     assert entries(client.get("/v1/feed", headers=bearer(keys, sub="mehmet"))) == []
+
+
+def test_an_unreadable_book_and_no_book_give_the_same_feed(conn, conn_b, keys, verifier, okf_dir):
+    """Two installations with the same readable publications; the second also has publications of a book that the
+    caller may not read, before, between and after them. Every page is the same: body, cursor (next link), ETag."""
+    write_manifest(okf_dir)
+    at = "2100-01-01T00:00:0{}+00:00"  # fixed times after the real ones, the same in both installations
+
+    def install(c, dsn, hidden):
+        for book in ("kitap", "gizli") if hidden else ("kitap",):
+            authz.grant(c, f"book:{book}", "curate", "user:admin")
+            publish(c, okf_dir, book, approved_by="user:admin")
+        authz.grant(c, "book:kitap", "read", U)
+        columns = [n for (n,) in c.execute("SELECT column_name FROM information_schema.columns WHERE table_name = "
+                                           "'publication' AND table_schema = current_schema() "
+                                           "AND column_name NOT IN ('id', 'published_at')")]
+        listed = ", ".join(columns)
+        for book, seconds in [("kitap", 1), ("kitap", 3)] + ([("gizli", 0), ("gizli", 2), ("gizli", 4)] * hidden):
+            c.execute(f"INSERT INTO publication ({listed}, published_at) SELECT {listed}, %s FROM publication "
+                      "WHERE book = %s ORDER BY id LIMIT 1", (at.format(seconds), book))
+        start = feed.cursor({"published_at": "2099-12-31T00:00:00+00:00", "book": "", "content_id": "",
+                             "profile_id": "", "rank": 1})
+        app = server.create_app(dsn=dsn, verifier=verifier, bridge=None, model=None, public_url=PUBLIC)
+        pages, url = [], f"/v1/feed?after={start}&limit=1"
+        with TestClient(app) as client:
+            while url:
+                page = client.get(url, headers=bearer(keys))
+                pages.append((page.status_code, page.content, page.headers["etag"]))
+                url = next_link(page)
+        return pages
+
+    dsn = os.environ["KUTUPHANE_TEST_DSN"]
+    alone = install(conn, dsn, hidden=False)
+    beside = install(conn_b, dsn + "?options=-csearch_path%3Dinstall_b,public", hidden=True)
+    assert len(alone) == 3 and alone == beside  # two pages of one entry, then the empty page
+
+
+def test_a_publication_that_commits_later_is_never_behind_the_cursor(client, keys, okf_dir, conn, conn2):
+    for book in ("early", "late"):
+        authz.grant(conn, f"book:{book}", "curate", "user:admin")
+        authz.grant(conn, f"book:{book}", "read", U)
+    h = bearer(keys)
+    with conn2.transaction():
+        conn2.execute("SELECT now()")  # this transaction starts first ...
+        publish(conn, okf_dir, "late", approved_by="user:admin")  # ... another one starts later and commits first
+        seen, _, poll = read_all(client, h)
+        assert [e["book"] for e in seen] == ["kitap", "late"]
+        publish(conn2, okf_dir, "early", approved_by="user:admin")  # commits when the block ends
+    assert [e["book"] for e in entries(client.get(poll, headers=h))] == ["early"]
 
 
 def test_the_feed_carries_no_file_text(client, keys, okf_dir):
