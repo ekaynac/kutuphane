@@ -300,8 +300,8 @@ The feed has **no file text**. It names the book, the version and who accepted i
 `publication` object of [`GET /v1/books`](#72-get-v1books). A book that you may not read has no entry and changes
 nothing in the feed: not the entries, not the cursor, not the `ETag`. There is no MCP tool for the feed.
 
-Query: `limit` (1 to 100 entries, default 50), `after` (a cursor from a `next` link: the entries after the last
-entry that you read).
+Query: `limit` (1 to 100 entries, default 50), `after` (a cursor from a `next` link: for each book, the last entry
+that you read; you get the entries after it, and every entry of a book that is not in it).
 
 **`200`:** `Content-Type: application/atom+xml`. Each `entry` has `id`, `title`, `updated` and `published` (the
 publication time), `summary` (who accepted, and the kind), a link to `/v1/books/{book}/files`, and one

@@ -14,6 +14,7 @@
 import contextlib
 import contextvars
 import dataclasses
+import datetime
 import functools
 import hashlib
 import logging
@@ -288,11 +289,12 @@ def op_feed(dsn, actor: Actor, public_url: str, after: str | None, limit: int = 
     per book on the page."""
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= feed.MAX_PAGE:
         raise BadRequest(f"limit must be an integer from 1 to {feed.MAX_PAGE}")
-    key = None if after is None else feed.parse_cursor(after)
+    sent = {} if after is None else feed.parse_cursor(after)
 
     def go(conn):
         books = _readable(authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"]))
-        page = catalog.publication_log(conn, books, key, limit)
+        state = {b: v for b, v in sent.items() if b in books}  # a book the caller may not read takes no part
+        page = catalog.publication_log(conn, books, state, limit)
         final = authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"])
         if _readable(final) != books:
             raise search.SearchChanged("authorization changed during the request; retry")
@@ -300,7 +302,9 @@ def op_feed(dsn, actor: Actor, public_url: str, after: str | None, limit: int = 
             obj = f"book:{book}"
             gate.log_event(conn, actor, "read_feed", obj, "read", final.decisions[obj]["read"],
                            final.policies.get(obj), None, None)
-        return feed.atom(page, limit, after, public_url)
+        for p in page:
+            state[p["book"]] = (datetime.datetime.fromisoformat(p["published_at"]), p["rank"])
+        return feed.atom(page, limit, after, feed.cursor(state) if page else None, public_url)
     return _run(dsn, go)
 
 

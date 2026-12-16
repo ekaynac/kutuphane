@@ -194,7 +194,6 @@
       "\"a passkey act approves an imported package for its signer\"",
       "\"a use policy admits an imported package with an attester\"",
       "\"duplicate file paths: the content id would not cover every stored file\"",
-      "\"the server clock is not later than the last publication: publish again when it is\"",
       "f\"approved_by must be a principal such as user:<name>, not {approved_by!r}\"",
       "f\"{book} is a journal: it has notes, never a published content version\"",
       "f\"{by} does not hold curate on book:{book}; the owner grants it first: \" f\"KUTUPHANE_CURATOR_DSN=... kutuphane grant book:{book} curate {by}\"",

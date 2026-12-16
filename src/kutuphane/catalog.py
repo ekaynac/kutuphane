@@ -189,19 +189,17 @@ def publish(conn, *, book: str, title: str, files: list[SourceFile], policy: dic
         conn.execute("UPDATE book SET title = %s, current_content = %s, current_profile = %s, current_policy = %s, "
                      "updated_at = now() WHERE slug = %s", (title, content_id, profile_id, policy_id, book))
         mapped = passagemap.map_book(conn, book)  # #140: cited and linked passages of earlier versions follow to it
-        # #293: one lock held to commit, and the clock read under it must be later than every publication before
-        # it: publications become visible in strictly increasing `published_at`, so a feed reader's cursor never
-        # passes a publication that commits later. A clock that is not ahead refuses (the time is never derived
-        # from other books' publications: a reader could learn about books it may not read).
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('kutuphane-publication', 0))")
-        now, last = conn.execute("SELECT clock_timestamp(), (SELECT max(published_at) FROM publication)").fetchone()
-        if last is not None and now <= last:
-            raise ValueError("the server clock is not later than the last publication: publish again when it is")
+        # #293: the book row lock above is held to commit, so the publications of one book are written one at a
+        # time. The time is taken now, under that lock, and is later than the book's last publication (also when
+        # the clock goes back): in each book, `published_at` grows in commit order, and a feed cursor, which keeps
+        # the last entry per book, never passes a publication that commits later. Only this book's own
+        # publications count: nothing about another book changes the time or the outcome.
         conn.execute("INSERT INTO publication (book, content_id, profile_id, policy_id, accepted_findings, "
                      "data_findings, approved_by, channel, package_import, acceptance, use_policy, act, published_at) "
-                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, GREATEST(clock_timestamp(), "
+                     "(SELECT max(published_at) + interval '1 microsecond' FROM publication WHERE book = %s)))",
                      (book, content_id, profile_id, policy_id, Jsonb(accepted), Jsonb(found), approved_by, channel,
-                      package_import, acceptance, use_policy, act, now))
+                      package_import, acceptance, use_policy, act, book))
     return Published(book, content_id, profile_id, policy_id, new_content=current[0] != content_id,
                      new_policy=current[1] != policy_id, quarantined=quarantined, accepted_findings=accepted,
                      data_findings=found, skill_scans=skillscan.summary(scans) + carried, passage_map=mapped)
@@ -251,24 +249,23 @@ def publications(conn, keys) -> dict:
             for b, c, pf, t, ch, by, kind, legacy, key, seq in rows}
 
 
-def publication_log(conn, slugs, after: tuple | None, limit: int) -> list[dict]:
+def publication_log(conn, slugs, after: dict, limit: int) -> list[dict]:
     """#293: up to `limit` publications of the books `slugs`, oldest first, each with the facts of that publication
-    (the keys of `publications`, and `book`, `profile_id`, `rank`). `after`: the (published_at, book, content_id,
-    profile_id, rank) of the last entry already read. `rank` numbers the publications that share the other four
-    values (one statement can publish a version twice). The order never uses the row id: the id would show how many
-    publications of other books came between two entries."""
-    at, book, content, profile, rank = after or (None, None, None, None, None)
+    (the keys of `publications`, and `book`, `profile_id`, `rank`). `after`: {book: (published_at, rank)} of the last
+    entry already read in each book; a book that is not in it gives all its publications. `rank` numbers the
+    publications of one book at one time (rows from before #293 can share a time). Progress is kept per book and the
+    order never uses the row id, so no book that the reader may not read changes what it gets."""
+    books = sorted(after)
     rows = conn.execute(
+        "WITH c(book, at, rank) AS (SELECT * FROM unnest(%s::text[], %s::timestamptz[], %s::bigint[])) "
         "SELECT p.book, p.content_id, p.profile_id, p.published_at, p.rank, p.channel, p.approved_by, p.acceptance, "
-        "p.acceptance_legacy, i.issuer, i.sequence FROM (SELECT *, row_number() OVER (PARTITION BY book, content_id, "
-        "profile_id, published_at ORDER BY id) AS rank FROM publication WHERE book = ANY(%s) "
-        "AND (%s::timestamptz IS NULL OR published_at >= %s)) p "  # older rows drop before the window: a poll is cheap
-        "LEFT JOIN package_import i ON i.id = p.package_import "
-        "WHERE %s::timestamptz IS NULL OR (p.published_at, p.book COLLATE \"C\", p.content_id COLLATE \"C\", "
-        "p.profile_id COLLATE \"C\", p.rank) > (%s::timestamptz, %s, %s, %s, %s) "
-        "ORDER BY p.published_at, p.book COLLATE \"C\", p.content_id COLLATE \"C\", p.profile_id COLLATE \"C\", "
-        "p.rank LIMIT %s",
-        (list(slugs), at, at, at, at, book, content, profile, rank, limit))
+        "p.acceptance_legacy, i.issuer, i.sequence FROM (SELECT q.*, row_number() OVER (PARTITION BY q.book, "
+        "q.published_at ORDER BY q.id) AS rank FROM publication q LEFT JOIN c ON c.book = q.book "
+        "WHERE q.book = ANY(%s) AND (c.at IS NULL OR q.published_at >= c.at)) p "  # older rows drop before the window
+        "LEFT JOIN c ON c.book = p.book LEFT JOIN package_import i ON i.id = p.package_import "
+        "WHERE c.at IS NULL OR (p.published_at, p.rank) > (c.at, c.rank) "
+        "ORDER BY p.published_at, p.book COLLATE \"C\", p.rank LIMIT %s",
+        (books, [after[b][0] for b in books], [after[b][1] for b in books], list(slugs), limit))
     return [{"book": b, "content_id": c, "profile_id": pf, "published_at": t.isoformat(), "rank": n, "channel": ch,
              "acceptance": _acceptance(kind, by, t, legacy), "issuer_key": key, "sequence": seq}
             for b, c, pf, t, n, ch, by, kind, legacy, key, seq in rows]

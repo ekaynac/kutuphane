@@ -4,7 +4,7 @@ import base64
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
@@ -82,8 +82,7 @@ def test_an_unreadable_book_and_no_book_give_the_same_feed(conn, conn_b, keys, v
         for book, seconds in [("kitap", 1), ("kitap", 3)] + ([("gizli", 0), ("gizli", 2), ("gizli", 4)] * hidden):
             c.execute(f"INSERT INTO publication ({listed}, published_at) SELECT {listed}, %s FROM publication "
                       "WHERE book = %s ORDER BY id LIMIT 1", (at.format(seconds), book))
-        start = feed.cursor({"published_at": "2099-12-31T00:00:00+00:00", "book": "a", "content_id": "ct_" + "0" * 64,
-                             "profile_id": "pf_" + "0" * 64, "rank": 1})
+        start = feed.cursor({"kitap": (datetime(2099, 12, 31, tzinfo=timezone.utc), 1)})
         app = server.create_app(dsn=dsn, verifier=verifier, bridge=None, model=None, public_url=PUBLIC)
         pages, url = [], f"/v1/feed?after={start}&limit=1"
         with TestClient(app) as client:
@@ -113,37 +112,49 @@ def test_a_publication_that_commits_later_is_never_behind_the_cursor(client, key
     assert [e["book"] for e in entries(client.get(poll, headers=h))] == ["early"]
 
 
-def test_a_clock_not_later_than_the_last_publication_refuses_to_publish(client, keys, okf_dir, conn):
-    """The last publication is ahead of the clock (a clock that went back): a new publication is refused, and nothing
-    is written, so its time is never taken from other books' publications and never falls behind a cursor."""
+def _future_copy(conn, book):
+    """A publication of `book` one hour ahead of the clock: what a clock that went back leaves behind."""
     columns = [c for (c,) in conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name = "
                                           "'publication' AND table_schema = current_schema() "
                                           "AND column_name NOT IN ('id', 'published_at')")]
     listed = ", ".join(columns)
     conn.execute(f"INSERT INTO publication ({listed}, published_at) SELECT {listed}, now() + interval '1 hour' "
-                 "FROM publication WHERE book = 'kitap'")
-    authz.grant(conn, "book:sonra", "curate", "user:admin")
-    with pytest.raises(ValueError, match="server clock is not later than the last publication"):
-        publish(conn, okf_dir, "sonra", approved_by="user:admin")
-    assert conn.execute("SELECT count(*) FROM publication WHERE book = 'sonra'").fetchone() == (0,)
-    assert conn.execute("SELECT current_content FROM book WHERE slug = 'sonra'").fetchone() in (None, (None,))
+                 "FROM publication WHERE book = %s ORDER BY id LIMIT 1", (book,))
 
 
-def test_two_racing_publications_are_written_one_after_the_other(client, keys, okf_dir, conn, conn2):
-    for book in ("ilk", "ikinci"):
-        authz.grant(conn, f"book:{book}", "curate", "user:admin")
-        authz.grant(conn, f"book:{book}", "read", U)
-    second = threading.Thread(target=publish, args=(conn, okf_dir, "ikinci"), kwargs={"approved_by": "user:admin"})
+def test_another_books_publication_never_changes_a_publication(okf_dir, conn, library):
+    """A publisher with `curate` on one book only: a hidden book's publication ahead of the clock changes neither
+    the outcome nor the time of its publication."""
+    _future_copy(conn, "gizli")
+    authz.grant(conn, "book:sonra", "curate", "user:limited")
+    before = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    publish(conn, okf_dir, "sonra", approved_by="user:limited")
+    (at,) = conn.execute("SELECT published_at FROM publication WHERE book = 'sonra'").fetchone()
+    assert before < at < before + timedelta(minutes=1)  # the clock, not the hidden time an hour ahead
+    assert at < conn.execute("SELECT max(published_at) FROM publication WHERE book = 'gizli'").fetchone()[0]
+
+
+def test_a_clock_behind_the_books_last_publication_still_gives_a_later_time(client, keys, okf_dir, conn):
+    _future_copy(conn, "kitap")
+    h = bearer(keys)
+    seen, _, poll = read_all(client, h)
+    assert [e["book"] for e in seen] == ["kitap", "kitap"]
+    publish(conn, okf_dir, "kitap", approved_by="user:admin")
+    (new,) = entries(client.get(poll, headers=h))
+    assert datetime.fromisoformat(new["published_at"]) > datetime.fromisoformat(seen[-1]["published_at"])
+
+
+def test_two_racing_publications_of_one_book_are_written_one_after_the_other(client, keys, okf_dir, conn, conn2):
+    second = threading.Thread(target=publish, args=(conn, okf_dir, "kitap"), kwargs={"approved_by": "user:admin"})
     with conn2.transaction():
-        publish(conn2, okf_dir, "ilk", approved_by="user:admin")  # holds the publication lock until the block ends
+        publish(conn2, okf_dir, "kitap", approved_by="user:admin")  # holds the book row lock until the block ends
         second.start()
         second.join(timeout=2)
-        assert second.is_alive()  # it waits for the lock
+        assert second.is_alive()  # it waits for the book
     second.join(timeout=30)
     assert not second.is_alive()
-    times = {e["book"]: datetime.fromisoformat(e["published_at"])
-             for e in entries(client.get("/v1/feed", headers=bearer(keys)))}
-    assert times["ikinci"] > times["ilk"]
+    times = [datetime.fromisoformat(e["published_at"]) for e in entries(client.get("/v1/feed", headers=bearer(keys)))]
+    assert len(times) == 3 and times == sorted(times) and len(set(times)) == 3
 
 
 def test_the_feed_carries_no_file_text(client, keys, okf_dir):
@@ -164,10 +175,10 @@ def test_an_entry_has_the_publication_facts_of_the_book_list(client, keys, libra
 
 
 def test_the_feed_and_entry_ids_belong_to_the_installation(conn, library):
-    rows = catalog.publication_log(conn, {"kitap"}, None, 1)
+    rows = catalog.publication_log(conn, {"kitap"}, {}, 1)
 
     def ids(public_url):
-        root = ET.fromstring(feed.atom(rows, 1, None, public_url))
+        root = ET.fromstring(feed.atom(rows, 1, None, None, public_url))
         return [root.find(f"{A}id").text, *(e.find(f"{A}id").text for e in root.iter(f"{A}entry"))]
     here, there = ids("https://a.example"), ids("https://b.example")
     assert here[0] == "https://a.example/v1/feed" and not set(here) & set(there)
@@ -184,7 +195,7 @@ def test_pages_give_each_entry_once_oldest_first(client, keys, okf_dir, conn):
     seen, _, _ = read_all(client, h)
     assert seen == whole
     after = parse_qs(urlsplit(next_link(client.get("/v1/feed?limit=2", headers=h))).query)["after"][0]
-    assert feed.parse_cursor(after)[1] == whole[1]["book"]
+    assert set(feed.parse_cursor(after)) == {whole[0]["book"], whole[1]["book"]}  # the last entry read, per book
 
 
 def test_two_publications_with_the_same_key_are_both_read_across_a_page_boundary(client, keys, conn):
@@ -198,8 +209,8 @@ def test_two_publications_with_the_same_key_are_both_read_across_a_page_boundary
 
 def test_a_poller_gets_304_until_a_new_readable_version(client, keys, okf_dir, conn):
     h = bearer(keys)
-    (last,) = catalog.publication_log(conn, {"kitap"}, None, 2)  # the entry that the poller read last
-    url = f"/v1/feed?after={feed.cursor(last)}"
+    (last,) = catalog.publication_log(conn, {"kitap"}, {}, 2)  # the entry that the poller read last
+    url = f"/v1/feed?after={feed.cursor({'kitap': (datetime.fromisoformat(last['published_at']), last['rank'])})}"
     empty = client.get(url, headers=h)
     assert entries(empty) == [] and next_link(empty) is None
     same = client.get(url, headers={**h, "If-None-Match": empty.headers["etag"]})
@@ -212,23 +223,32 @@ def test_a_poller_gets_304_until_a_new_readable_version(client, keys, okf_dir, c
     assert changed.status_code == 200 and [e["book"] for e in entries(changed)] == ["yeni"]
 
 
-def _raw_cursor(*key) -> str:
-    return base64.urlsafe_b64encode(json.dumps(list(key)).encode()).decode()
+def _raw_cursor(state) -> str:
+    return base64.urlsafe_b64encode(json.dumps(state).encode()).decode()
 
 
-AT, CT, PF = "2026-12-16T00:00:00+00:00", "ct_" + "0" * 64, "pf_" + "0" * 64
+AT = "2026-12-16T00:00:00+00:00"
 
 
 @pytest.mark.parametrize("params", [{"limit": "0"}, {"limit": "101"}, {"limit": "x"}, {"after": "not-a-cursor"},
-                                    {"after": "WyIyMDI2LTEyLTE2Il0"},  # a JSON list of one value
-                                    {"after": _raw_cursor(AT, "a\u0000b", CT, PF, 1)},  # NUL in the book
-                                    {"after": _raw_cursor(AT, "kitap", "ct_x", PF, 1)},
-                                    {"after": _raw_cursor(AT, "kitap", CT, "pl_" + "0" * 64, 1)},
-                                    {"after": _raw_cursor(AT, "kitap", CT, PF, 0)},
-                                    {"after": _raw_cursor("2026-12-16T00:00:00", "kitap", CT, PF, 1)}])  # no zone
+                                    {"after": _raw_cursor([AT, 1])},  # not an object
+                                    {"after": _raw_cursor({})},
+                                    {"after": _raw_cursor({"a\u0000b": [AT, 1]})},  # NUL in the book
+                                    {"after": _raw_cursor({"Kitap": [AT, 1]})},  # not a book slug
+                                    {"after": _raw_cursor({"kitap": [AT, 0]})},
+                                    {"after": _raw_cursor({"kitap": [AT, True]})},
+                                    {"after": _raw_cursor({"kitap": ["2026-12-16T00:00:00", 1]})},  # no zone
+                                    {"after": _raw_cursor({"kitap": ["9999-12-31T23:00:00-15:00", 1]})}])  # past 9999
 def test_a_bad_limit_or_cursor_is_400(client, keys, params):
     r = client.get("/v1/feed", params=params, headers=bearer(keys))
-    assert r.status_code == 400
+    assert r.status_code == 400 and "error" in r.json()
+
+
+def test_a_cursor_time_with_any_offset_is_read_in_utc(client, keys):
+    # +16:00 is outside what PostgreSQL reads as an offset; the cursor gives the database a UTC time
+    r = client.get("/v1/feed", params={"after": _raw_cursor({"kitap": ["2000-01-01T00:00:00+16:00", 1]})},
+                   headers=bearer(keys))
+    assert r.status_code == 200 and [e["book"] for e in entries(r)] == ["kitap"]
 
 
 def test_the_feed_needs_a_token(client):
