@@ -189,16 +189,19 @@ def publish(conn, *, book: str, title: str, files: list[SourceFile], policy: dic
         conn.execute("UPDATE book SET title = %s, current_content = %s, current_profile = %s, current_policy = %s, "
                      "updated_at = now() WHERE slug = %s", (title, content_id, profile_id, policy_id, book))
         mapped = passagemap.map_book(conn, book)  # #140: cited and linked passages of earlier versions follow to it
-        # #293: one lock held to commit, and a time taken under it that is later than every publication before it
-        # (also when the clock goes back): publications become visible in strictly increasing `published_at`, so a
-        # feed reader's cursor never passes a publication that commits later.
+        # #293: one lock held to commit, and the clock read under it must be later than every publication before
+        # it: publications become visible in strictly increasing `published_at`, so a feed reader's cursor never
+        # passes a publication that commits later. A clock that is not ahead refuses (the time is never derived
+        # from other books' publications: a reader could learn about books it may not read).
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('kutuphane-publication', 0))")
+        now, last = conn.execute("SELECT clock_timestamp(), (SELECT max(published_at) FROM publication)").fetchone()
+        if last is not None and now <= last:
+            raise ValueError("the server clock is not later than the last publication: publish again when it is")
         conn.execute("INSERT INTO publication (book, content_id, profile_id, policy_id, accepted_findings, "
                      "data_findings, approved_by, channel, package_import, acceptance, use_policy, act, published_at) "
-                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, GREATEST(clock_timestamp(), "
-                     "(SELECT max(published_at) + interval '1 microsecond' FROM publication)))",
+                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                      (book, content_id, profile_id, policy_id, Jsonb(accepted), Jsonb(found), approved_by, channel,
-                      package_import, acceptance, use_policy, act))
+                      package_import, acceptance, use_policy, act, now))
     return Published(book, content_id, profile_id, policy_id, new_content=current[0] != content_id,
                      new_policy=current[1] != policy_id, quarantined=quarantined, accepted_findings=accepted,
                      data_findings=found, skill_scans=skillscan.summary(scans) + carried, passage_map=mapped)

@@ -5,13 +5,17 @@ feed and subscription model (#239)."""
 import base64
 import hashlib
 import json
+import re
 from datetime import datetime
 from urllib.parse import urlencode
 from xml.etree import ElementTree as ET
 
+from . import ids
+
 ATOM, NS = "http://www.w3.org/2005/Atom", "urn:kutuphane:feed:1"
 PAGE, MAX_PAGE = 50, 100
 EMPTY_UPDATED = "1970-01-01T00:00:00+00:00"  # Atom needs `updated`; a page with no entry has nothing newer
+_PARTS = (re.compile(ids.SLUG), re.compile(r"ct_[0-9a-f]{64}"), re.compile(r"pf_[0-9a-f]{64}"))  # book, version, profile
 ET.register_namespace("", ATOM)
 ET.register_namespace("k", NS)
 
@@ -28,8 +32,9 @@ def parse_cursor(text: str) -> tuple:
     """The `after` of a request: (published_at, book, content_id, profile_id, rank). Anything else is a `ValueError`."""
     try:
         key = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
-        if not (isinstance(key, list) and len(key) == 5 and all(isinstance(k, str) for k in key[:4])
-                and type(key[4]) is int and key[4] >= 1):
+        if not (isinstance(key, list) and len(key) == 5 and isinstance(key[0], str)
+                and all(isinstance(k, str) and p.fullmatch(k) for k, p in zip(key[1:4], _PARTS))
+                and type(key[4]) is int and 1 <= key[4] <= 2**31):
             raise ValueError
         at = datetime.fromisoformat(key[0])
         if at.tzinfo is None:

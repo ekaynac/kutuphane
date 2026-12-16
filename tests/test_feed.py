@@ -1,5 +1,7 @@
 """#293: `GET /v1/feed`, the Atom feed of the publications of the books that the caller may read: no file text, oldest
 first, a page at a time after a cursor, an ETag that only the caller's own books change."""
+import base64
+import json
 import os
 import threading
 from datetime import datetime
@@ -80,8 +82,8 @@ def test_an_unreadable_book_and_no_book_give_the_same_feed(conn, conn_b, keys, v
         for book, seconds in [("kitap", 1), ("kitap", 3)] + ([("gizli", 0), ("gizli", 2), ("gizli", 4)] * hidden):
             c.execute(f"INSERT INTO publication ({listed}, published_at) SELECT {listed}, %s FROM publication "
                       "WHERE book = %s ORDER BY id LIMIT 1", (at.format(seconds), book))
-        start = feed.cursor({"published_at": "2099-12-31T00:00:00+00:00", "book": "", "content_id": "",
-                             "profile_id": "", "rank": 1})
+        start = feed.cursor({"published_at": "2099-12-31T00:00:00+00:00", "book": "a", "content_id": "ct_" + "0" * 64,
+                             "profile_id": "pf_" + "0" * 64, "rank": 1})
         app = server.create_app(dsn=dsn, verifier=verifier, bridge=None, model=None, public_url=PUBLIC)
         pages, url = [], f"/v1/feed?after={start}&limit=1"
         with TestClient(app) as client:
@@ -111,22 +113,20 @@ def test_a_publication_that_commits_later_is_never_behind_the_cursor(client, key
     assert [e["book"] for e in entries(client.get(poll, headers=h))] == ["early"]
 
 
-def test_a_clock_behind_the_last_publication_still_gives_a_later_time(client, keys, okf_dir, conn):
-    """A publication time from a clock that is ahead (or a clock that goes back later): the next publication still
-    gets a later time, so a poller whose cursor is at the newest entry gets it."""
+def test_a_clock_not_later_than_the_last_publication_refuses_to_publish(client, keys, okf_dir, conn):
+    """The last publication is ahead of the clock (a clock that went back): a new publication is refused, and nothing
+    is written, so its time is never taken from other books' publications and never falls behind a cursor."""
     columns = [c for (c,) in conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name = "
                                           "'publication' AND table_schema = current_schema() "
                                           "AND column_name NOT IN ('id', 'published_at')")]
     listed = ", ".join(columns)
     conn.execute(f"INSERT INTO publication ({listed}, published_at) SELECT {listed}, now() + interval '1 hour' "
                  "FROM publication WHERE book = 'kitap'")
-    h = bearer(keys)
-    seen, _, poll = read_all(client, h)
-    assert len(seen) == 2
-    grant_and_publish(conn, okf_dir, "sonra")
-    (new,) = entries(client.get(poll, headers=h))
-    assert new["book"] == "sonra"
-    assert datetime.fromisoformat(new["published_at"]) > datetime.fromisoformat(seen[-1]["published_at"])
+    authz.grant(conn, "book:sonra", "curate", "user:admin")
+    with pytest.raises(ValueError, match="server clock is not later than the last publication"):
+        publish(conn, okf_dir, "sonra", approved_by="user:admin")
+    assert conn.execute("SELECT count(*) FROM publication WHERE book = 'sonra'").fetchone() == (0,)
+    assert conn.execute("SELECT current_content FROM book WHERE slug = 'sonra'").fetchone() in (None, (None,))
 
 
 def test_two_racing_publications_are_written_one_after_the_other(client, keys, okf_dir, conn, conn2):
@@ -212,8 +212,20 @@ def test_a_poller_gets_304_until_a_new_readable_version(client, keys, okf_dir, c
     assert changed.status_code == 200 and [e["book"] for e in entries(changed)] == ["yeni"]
 
 
+def _raw_cursor(*key) -> str:
+    return base64.urlsafe_b64encode(json.dumps(list(key)).encode()).decode()
+
+
+AT, CT, PF = "2026-12-16T00:00:00+00:00", "ct_" + "0" * 64, "pf_" + "0" * 64
+
+
 @pytest.mark.parametrize("params", [{"limit": "0"}, {"limit": "101"}, {"limit": "x"}, {"after": "not-a-cursor"},
-                                    {"after": "WyIyMDI2LTEyLTE2Il0"}])  # a JSON list of one value
+                                    {"after": "WyIyMDI2LTEyLTE2Il0"},  # a JSON list of one value
+                                    {"after": _raw_cursor(AT, "a\u0000b", CT, PF, 1)},  # NUL in the book
+                                    {"after": _raw_cursor(AT, "kitap", "ct_x", PF, 1)},
+                                    {"after": _raw_cursor(AT, "kitap", CT, "pl_" + "0" * 64, 1)},
+                                    {"after": _raw_cursor(AT, "kitap", CT, PF, 0)},
+                                    {"after": _raw_cursor("2026-12-16T00:00:00", "kitap", CT, PF, 1)}])  # no zone
 def test_a_bad_limit_or_cursor_is_400(client, keys, params):
     r = client.get("/v1/feed", params=params, headers=bearer(keys))
     assert r.status_code == 400
