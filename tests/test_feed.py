@@ -12,8 +12,9 @@ from xml.etree import ElementTree as ET
 import pytest
 from starlette.testclient import TestClient
 
-from kutuphane import authz, catalog, feed, server
-from test_catalog_read import client, library, publish  # noqa: F401 (fixtures)
+from kutuphane import authz, catalog, feed, packages, server, signing
+from conftest import licensed
+from test_catalog_read import POLICY, client, library, publish  # noqa: F401 (fixtures)
 from test_kstd import write_manifest
 from test_server import PUBLIC, U, bearer, keys, verifier  # noqa: F401 (fixtures)
 
@@ -299,6 +300,33 @@ def test_a_cursor_of_the_most_books_with_long_names_is_accepted_and_fits_a_reque
     text = feed.cursor(state)
     url = "/v1/feed?" + "&".join(f"book={b}" for b in state) + f"&after={text}&limit=100"
     assert feed.parse_cursor(text) == state and len(url) < 8192
+
+
+def test_rights_that_change_during_the_read_give_409(client, keys, monkeypatch):
+    real, calls = server._readable, []
+
+    def changing(verdict):
+        calls.append(1)
+        return real(verdict) | ({"yeni"} if len(calls) > 1 else set())  # a right that arrives between the decisions
+    monkeypatch.setattr(server, "_readable", changing)
+    r = client.get("/v1/feed", headers=bearer(keys))
+    assert r.status_code == 409 and r.json() == {"error": "authorization changed during the request; retry"}
+
+
+def test_an_imported_package_shows_its_key_and_sequence(conn, conn_b, okf_dir, tmp_path):
+    authz.grant(conn, "book:kitap", "curate", "user:admin")
+    authz.grant(conn_b, "book:kitap", "curate", "user:x")
+    publish(conn, licensed(okf_dir), "kitap", approved_by="user:admin")
+    info = signing.generate(tmp_path / "a.key")
+    packages.trust(conn_b, open(info["public_key"], "rb").read(), expected_fingerprint=info["fingerprint"],
+                   name="A", by="user:admin")
+    received = packages.receive(conn_b, packages.export(conn, "kitap", signing.load_private(tmp_path / "a.key")))
+    packages.approve(conn_b, received["id"], by="user:x", policy=POLICY)
+    (row,) = catalog.publication_log(conn_b, {"kitap"}, {}, 10)
+    (entry,) = [e.find(f"{{{feed.NS}}}publication").attrib
+                for e in ET.fromstring(feed.atom([row], 10, None, None, PUBLIC)).iter(f"{A}entry")]
+    assert entry["channel"] == "import" and entry["acceptance"] == "operator_cli" and entry["accepted_by"] == "user:x"
+    assert entry["issuer_key"] == info["fingerprint"] and entry["sequence"] == str(received["sequence"])
 
 
 def test_the_feed_needs_a_token(client):
