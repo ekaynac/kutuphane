@@ -189,12 +189,14 @@ def publish(conn, *, book: str, title: str, files: list[SourceFile], policy: dic
         conn.execute("UPDATE book SET title = %s, current_content = %s, current_profile = %s, current_policy = %s, "
                      "updated_at = now() WHERE slug = %s", (title, content_id, profile_id, policy_id, book))
         mapped = passagemap.map_book(conn, book)  # #140: cited and linked passages of earlier versions follow to it
-        # #293: one lock held to commit, and the time taken under it: publications become visible in the order of
-        # `published_at`, so a feed reader's cursor never passes a publication that commits later.
+        # #293: one lock held to commit, and a time taken under it that is later than every publication before it
+        # (also when the clock goes back): publications become visible in strictly increasing `published_at`, so a
+        # feed reader's cursor never passes a publication that commits later.
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('kutuphane-publication', 0))")
         conn.execute("INSERT INTO publication (book, content_id, profile_id, policy_id, accepted_findings, "
                      "data_findings, approved_by, channel, package_import, acceptance, use_policy, act, published_at) "
-                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())",
+                     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, GREATEST(clock_timestamp(), "
+                     "(SELECT max(published_at) + interval '1 microsecond' FROM publication)))",
                      (book, content_id, profile_id, policy_id, Jsonb(accepted), Jsonb(found), approved_by, channel,
                       package_import, acceptance, use_policy, act))
     return Published(book, content_id, profile_id, policy_id, new_content=current[0] != content_id,
@@ -256,13 +258,14 @@ def publication_log(conn, slugs, after: tuple | None, limit: int) -> list[dict]:
     rows = conn.execute(
         "SELECT p.book, p.content_id, p.profile_id, p.published_at, p.rank, p.channel, p.approved_by, p.acceptance, "
         "p.acceptance_legacy, i.issuer, i.sequence FROM (SELECT *, row_number() OVER (PARTITION BY book, content_id, "
-        "profile_id, published_at ORDER BY id) AS rank FROM publication WHERE book = ANY(%s)) p "
+        "profile_id, published_at ORDER BY id) AS rank FROM publication WHERE book = ANY(%s) "
+        "AND (%s::timestamptz IS NULL OR published_at >= %s)) p "  # older rows drop before the window: a poll is cheap
         "LEFT JOIN package_import i ON i.id = p.package_import "
         "WHERE %s::timestamptz IS NULL OR (p.published_at, p.book COLLATE \"C\", p.content_id COLLATE \"C\", "
         "p.profile_id COLLATE \"C\", p.rank) > (%s::timestamptz, %s, %s, %s, %s) "
         "ORDER BY p.published_at, p.book COLLATE \"C\", p.content_id COLLATE \"C\", p.profile_id COLLATE \"C\", "
         "p.rank LIMIT %s",
-        (list(slugs), at, at, book, content, profile, rank, limit))
+        (list(slugs), at, at, at, at, book, content, profile, rank, limit))
     return [{"book": b, "content_id": c, "profile_id": pf, "published_at": t.isoformat(), "rank": n, "channel": ch,
              "acceptance": _acceptance(kind, by, t, legacy), "issuer_key": key, "sequence": seq}
             for b, c, pf, t, n, ch, by, kind, legacy, key, seq in rows]

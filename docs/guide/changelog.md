@@ -16,10 +16,12 @@ For the terms, read [concepts.md](concepts.md).
   nothing in the feed.
   See [http-api.md](http-api.md#74-get-v1feed). This is the first step of the feed and subscription model between
   installations (D90).
-- The publication time (`published_at`, `acceptance.at`) is now the time when the publication is written at the end
-  of `ingest` or `approve-import`, not the start of its transaction. Publications are written one at a time, so a
-  feed reader never misses one that commits later. Earlier rows do not change.
-- No migration and no new setting. No consumer change: no existing tool, route, result or error text changes.
+- The publication time (`published_at`, `acceptance.at`) of a new publication is now the time when it is written at
+  the end of `ingest` or `approve-import`, not the start of its transaction, and it is always later than the time of
+  every earlier publication. Publications are written one at a time, so a feed reader never misses one that commits
+  later. The times of earlier publications do not change.
+- No migration and no new setting. No existing tool, route, result key or error text changes; only the value of the
+  publication time of new publications, as above.
 
 ## v1.1.1 (2026-12-14)
 

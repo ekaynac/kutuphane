@@ -1,6 +1,8 @@
 """#293: `GET /v1/feed`, the Atom feed of the publications of the books that the caller may read: no file text, oldest
 first, a page at a time after a cursor, an ETag that only the caller's own books change."""
 import os
+import threading
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
@@ -109,6 +111,41 @@ def test_a_publication_that_commits_later_is_never_behind_the_cursor(client, key
     assert [e["book"] for e in entries(client.get(poll, headers=h))] == ["early"]
 
 
+def test_a_clock_behind_the_last_publication_still_gives_a_later_time(client, keys, okf_dir, conn):
+    """A publication time from a clock that is ahead (or a clock that goes back later): the next publication still
+    gets a later time, so a poller whose cursor is at the newest entry gets it."""
+    columns = [c for (c,) in conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name = "
+                                          "'publication' AND table_schema = current_schema() "
+                                          "AND column_name NOT IN ('id', 'published_at')")]
+    listed = ", ".join(columns)
+    conn.execute(f"INSERT INTO publication ({listed}, published_at) SELECT {listed}, now() + interval '1 hour' "
+                 "FROM publication WHERE book = 'kitap'")
+    h = bearer(keys)
+    seen, _, poll = read_all(client, h)
+    assert len(seen) == 2
+    grant_and_publish(conn, okf_dir, "sonra")
+    (new,) = entries(client.get(poll, headers=h))
+    assert new["book"] == "sonra"
+    assert datetime.fromisoformat(new["published_at"]) > datetime.fromisoformat(seen[-1]["published_at"])
+
+
+def test_two_racing_publications_are_written_one_after_the_other(client, keys, okf_dir, conn, conn2):
+    for book in ("ilk", "ikinci"):
+        authz.grant(conn, f"book:{book}", "curate", "user:admin")
+        authz.grant(conn, f"book:{book}", "read", U)
+    second = threading.Thread(target=publish, args=(conn, okf_dir, "ikinci"), kwargs={"approved_by": "user:admin"})
+    with conn2.transaction():
+        publish(conn2, okf_dir, "ilk", approved_by="user:admin")  # holds the publication lock until the block ends
+        second.start()
+        second.join(timeout=2)
+        assert second.is_alive()  # it waits for the lock
+    second.join(timeout=30)
+    assert not second.is_alive()
+    times = {e["book"]: datetime.fromisoformat(e["published_at"])
+             for e in entries(client.get("/v1/feed", headers=bearer(keys)))}
+    assert times["ikinci"] > times["ilk"]
+
+
 def test_the_feed_carries_no_file_text(client, keys, okf_dir):
     body = client.get("/v1/feed", headers=bearer(keys)).text
     lines = [line.strip() for f in Path(okf_dir).rglob("*.md")
@@ -142,7 +179,7 @@ def test_pages_give_each_entry_once_oldest_first(client, keys, okf_dir, conn):
     h = bearer(keys)
     whole = entries(client.get("/v1/feed", headers=h))
     assert len(whole) == 5
-    order = [(e["published_at"], e["book"]) for e in whole]
+    order = [(datetime.fromisoformat(e["published_at"]), e["book"]) for e in whole]
     assert order == sorted(order)
     seen, _, _ = read_all(client, h)
     assert seen == whole
