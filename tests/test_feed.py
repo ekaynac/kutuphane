@@ -59,8 +59,8 @@ def test_the_feed_is_what_the_readable_books_alone_give(client, keys, okf_dir, c
     publish(conn, okf_dir, "gizli", approved_by="user:admin")  # a new version of a book the caller may not read
     again = client.get("/v1/feed", headers=h)
     assert again.content == first.content and again.headers["etag"] == first.headers["etag"]
-    events = conn.execute("SELECT DISTINCT object FROM access_event WHERE action = 'read_feed'").fetchall()
-    assert events == [("book:kitap",)]
+    events = conn.execute("SELECT DISTINCT object FROM access_event WHERE action = 'read_feed' ORDER BY object")
+    assert events.fetchall() == [("book:gunluk",), ("book:kitap",)]  # the readable book and journal, never gizli
     assert entries(client.get("/v1/feed", headers=bearer(keys, sub="mehmet"))) == []
 
 
@@ -249,6 +249,45 @@ def test_a_cursor_time_with_any_offset_is_read_in_utc(client, keys):
     r = client.get("/v1/feed", params={"after": _raw_cursor({"kitap": ["2000-01-01T00:00:00+16:00", 1]})},
                    headers=bearer(keys))
     assert r.status_code == 200 and [e["book"] for e in entries(r)] == ["kitap"]
+
+
+def test_a_feed_covers_at_most_max_books_and_book_selects_them(client, keys, conn):
+    for n in range(feed.MAX_BOOKS):  # with kitap and gunluk: more readable books than one feed takes
+        conn.execute("INSERT INTO book (slug, title) VALUES (%s, %s)", (f"extra-{n}", f"Extra {n}"))
+        authz.grant(conn, f"book:extra-{n}", "read", U)
+    h = bearer(keys)
+    many = client.get("/v1/feed", headers=h)
+    assert many.status_code == 400 and f"select at most {feed.MAX_BOOKS} with book" in many.json()["error"]
+    picked = client.get("/v1/feed", params=[("book", "kitap"), ("book", "extra-1")], headers=h)
+    assert [e["book"] for e in entries(picked)] == ["kitap"]
+    links = [link.get("href") for link in ET.fromstring(picked.content).findall(f"{A}link")]  # self and next
+    assert len(links) == 2 and all(parse_qs(urlsplit(link).query)["book"] == ["kitap", "extra-1"] for link in links)
+
+
+def test_selecting_an_unreadable_book_is_selecting_a_missing_one(client, keys):
+    h = bearer(keys)
+    hidden = client.get("/v1/feed", params={"book": "gizli"}, headers=h)
+    missing = client.get("/v1/feed", params={"book": "yok"}, headers=h)
+    assert entries(hidden) == entries(missing) == []
+    assert hidden.content.replace(b"gizli", b"yok") == missing.content
+
+
+def test_every_read_is_logged_also_an_empty_page_and_a_304(client, keys, conn):
+    h = bearer(keys)
+    _, _, poll = read_all(client, h)
+    count = lambda: conn.execute("SELECT count(*) FROM access_event WHERE action = 'read_feed'").fetchone()[0]  # noqa: E731
+    before = count()
+    empty = client.get(poll, headers=h)
+    client.get(poll, headers={**h, "If-None-Match": empty.headers["etag"]})
+    assert count() == before + 4  # two readable books (kitap, the journal gunluk) in the feed, two reads
+
+
+def test_a_cursor_of_the_most_books_with_long_names_is_accepted_and_fits_a_request_line():
+    state = {f"{n:02d}" + "a" * 61: (datetime(2026, 12, 16, 12, 0, 0, 123456, tzinfo=timezone.utc), 2**31)
+             for n in range(feed.MAX_BOOKS)}
+    text = feed.cursor(state)
+    url = "/v1/feed?" + "&".join(f"book={b}" for b in state) + f"&after={text}&limit=100"
+    assert feed.parse_cursor(text) == state and len(url) < 8192
 
 
 def test_the_feed_needs_a_token(client):

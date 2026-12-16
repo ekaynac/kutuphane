@@ -300,8 +300,11 @@ The feed has **no file text**. It names the book, the version and who accepted i
 `publication` object of [`GET /v1/books`](#72-get-v1books). A book that you may not read has no entry and changes
 nothing in the feed: not the entries, not the cursor, not the `ETag`. There is no MCP tool for the feed.
 
-Query: `limit` (1 to 100 entries, default 50), `after` (a cursor from a `next` link: for each book, the last entry
-that you read; you get the entries after it, and every entry of a book that is not in it).
+Query: `book` (optional, repeatable: the books of the feed, 1 to 25; a book that you may not read is the same as a
+book that does not exist: it has no entry), `limit` (1 to 100 entries, default 50), `after` (a cursor from a `next`
+link: for each book, the last entry that you read; you get the entries after it, and every entry of a book that is
+not in it). One feed covers at most 25 books: if you may read more and send no `book`, the answer is `400`. The
+`next` link keeps your `book` values.
 
 **`200`:** `Content-Type: application/atom+xml`. Each `entry` has `id`, `title`, `updated` and `published` (the
 publication time), `summary` (who accepted, and the kind), a link to `/v1/books/{book}/files`, and one
@@ -314,9 +317,10 @@ empty page has no `next`. The feed `id` and each entry `id` contain this install
 **Polling:** follow the `next` links until a page is empty, and keep the URL of that empty page; ask for it again
 later. Each response has an `ETag` (a digest of what you see) and `Cache-Control: private, no-cache`. Send it back
 in `If-None-Match`: an unchanged page gives `304` with no body.
-Each book on the page gets one `read_feed` event in the audit log.
+Each read (also an empty page or a `304`) gives one `read_feed` event for each book of the feed in the audit log.
 
-**Errors:** `400` (`limit` not an integer, or out of range; `after` not a cursor of this feed), `401`, `409`
+**Errors:** `400` (`limit` not an integer, or out of range; `book` not 1 to 25 book slugs; more than 25 readable
+books and no `book`; `after` not a cursor of this feed), `401`, `409`
 (your rights changed while the feed was read; send the request again).
 
 ## 8. Notes (agent memory)

@@ -13,7 +13,7 @@ For the terms, read [concepts.md](concepts.md).
 - `GET /v1/feed` is an Atom feed of the publications of the books that the token may read, oldest first, with no
   file text: the book, the version, who accepted it, and when. Follow the `next` links until a page is empty, keep
   that URL, and poll it with `If-None-Match` (`304` when nothing is new). A book that the token may not read changes
-  nothing in the feed.
+  nothing in the feed. One feed covers at most 25 books; select them with `book` when the token may read more.
   See [http-api.md](http-api.md#74-get-v1feed). This is the first step of the feed and subscription model between
   installations (D90).
 - The publication time (`published_at`, `acceptance.at`) of a new publication is now the time when it is written at

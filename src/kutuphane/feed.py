@@ -18,7 +18,7 @@ from . import ids
 
 ATOM, NS = "http://www.w3.org/2005/Atom", "urn:kutuphane:feed:1"
 PAGE, MAX_PAGE = 50, 100
-MAX_CURSOR_BOOKS = 1000
+MAX_BOOKS = 25  # books in one feed and its cursor: 25 slugs of 63 characters, as `book` and in `after`, fit 8 KiB
 EMPTY_UPDATED = "1970-01-01T00:00:00+00:00"  # Atom needs `updated`; a page with no entry has nothing newer
 _SLUG = re.compile(ids.SLUG)
 ET.register_namespace("", ATOM)
@@ -35,7 +35,7 @@ def parse_cursor(text: str) -> dict:
     """The `after` of a request: {book: (published_at in UTC, rank)}. Anything else is a `ValueError`."""
     try:
         state = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
-        if not (isinstance(state, dict) and 1 <= len(state) <= MAX_CURSOR_BOOKS):
+        if not (isinstance(state, dict) and 1 <= len(state) <= MAX_BOOKS):
             raise ValueError
         out = {}
         for book, value in state.items():
@@ -55,10 +55,16 @@ def _id_key(entry: dict) -> list:
     return [entry["published_at"], entry["book"], entry["content_id"], entry["profile_id"], entry["rank"]]
 
 
-def atom(entries: list[dict], limit: int, after: str | None, following: str | None, public_url: str) -> bytes:
+def atom(entries: list[dict], limit: int, after: str | None, following: str | None, public_url: str,
+         selected: list[str] | None = None) -> bytes:
     """The feed document of one page. `following`: the cursor after this page, for the `next` link (a page with
-    entries has one, so a poller always has a cursor to keep; an empty page has nothing new). `public_url` makes the
-    feed id and the entry ids unique to this installation (RFC 4287 4.2.6)."""
+    entries has one, so a poller always has a cursor to keep; an empty page has nothing new). `selected`: the `book`
+    values of the request, kept in both links. `public_url` makes the feed id and the entry ids unique to this
+    installation (RFC 4287 4.2.6)."""
+    def href(cursor_text):
+        query = [("book", b) for b in selected or ()] + [("after", cursor_text)] * (cursor_text is not None)
+        return "/v1/feed?" + urlencode(query + [("limit", limit)])
+
     def el(parent, tag, text=None, ns=ATOM, **attrs):
         e = ET.SubElement(parent, f"{{{ns}}}{tag}", {k: v for k, v in attrs.items() if v is not None})
         e.text = text
@@ -70,10 +76,9 @@ def atom(entries: list[dict], limit: int, after: str | None, following: str | No
     el(root, "title", "Kütüphane publications")
     el(root, "updated", entries[-1]["published_at"] if entries else EMPTY_UPDATED)
     el(el(root, "author"), "name", "Kütüphane")
-    query = {"after": after, "limit": limit}
-    el(root, "link", rel="self", href="/v1/feed?" + urlencode({k: v for k, v in query.items() if v is not None}))
+    el(root, "link", rel="self", href=href(after))
     if following is not None:
-        el(root, "link", rel="next", href="/v1/feed?" + urlencode({"after": following, "limit": limit}))
+        el(root, "link", rel="next", href=href(following))
     for p in entries:
         acceptance = p["acceptance"]
         entry = el(root, "entry")

@@ -282,29 +282,40 @@ def op_books(dsn, actor: Actor) -> list[dict]:
     return _run(dsn, go)
 
 
-def op_feed(dsn, actor: Actor, public_url: str, after: str | None, limit: int = feed.PAGE) -> bytes:
-    """#293: one page of the publication feed (Atom) of the books that the caller may read now. A book it may not read
-    leaves no trace: no entry, and nothing in the cursor or the page size. Decided before the read and again before
-    delivery: when the readable books changed in between, the request is refused (409, retry). One `read_feed` event
-    per book on the page."""
+def op_feed(dsn, actor: Actor, public_url: str, after: str | None, limit: int = feed.PAGE,
+            selected: list[str] | None = None) -> bytes:
+    """#293: one page of the publication feed (Atom) of the books that the caller may read now, or of the `selected`
+    ones among them (at most feed.MAX_BOOKS in one feed). A book it may not read leaves no trace: no entry, and
+    nothing in the cursor or the page size; selecting one is the same as selecting a missing book. Decided before
+    the read and again before delivery: when the readable books changed in between, the request is refused (409,
+    retry). One `read_feed` event per book of the feed, on every read (also an empty page or a 304)."""
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= feed.MAX_PAGE:
         raise BadRequest(f"limit must be an integer from 1 to {feed.MAX_PAGE}")
+    if selected is not None and not (1 <= len(selected) <= feed.MAX_BOOKS
+                                     and all(authz.OBJECT.match(f"book:{b}") for b in selected)):
+        raise BadRequest(f"book must be 1 to {feed.MAX_BOOKS} book slugs")
     sent = {} if after is None else feed.parse_cursor(after)
 
     def go(conn):
-        books = _readable(authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"]))
-        state = {b: v for b, v in sent.items() if b in books}  # a book the caller may not read takes no part
+        def scope(verdict):
+            readable = _readable(verdict)
+            return readable if selected is None else readable & set(selected)
+        books = scope(authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"]))
+        if len(books) > feed.MAX_BOOKS:  # the caller's own books: it can list them, so the count tells it nothing
+            raise BadRequest(f"you may read more than {feed.MAX_BOOKS} books: "
+                             f"select at most {feed.MAX_BOOKS} with book")
+        state = {b: v for b, v in sent.items() if b in books}  # a book outside the feed takes no part
         page = catalog.publication_log(conn, books, state, limit)
         final = authz.allowed(conn, actor.principal, actor.on_behalf_of, ["read"])
-        if _readable(final) != books:
+        if scope(final) != books:
             raise search.SearchChanged("authorization changed during the request; retry")
-        for book in sorted({p["book"] for p in page}):
+        for book in sorted(books):
             obj = f"book:{book}"
             gate.log_event(conn, actor, "read_feed", obj, "read", final.decisions[obj]["read"],
                            final.policies.get(obj), None, None)
         for p in page:
             state[p["book"]] = (datetime.datetime.fromisoformat(p["published_at"]), p["rank"])
-        return feed.atom(page, limit, after, feed.cursor(state) if page else None, public_url)
+        return feed.atom(page, limit, after, feed.cursor(state) if page else None, public_url, selected)
     return _run(dsn, go)
 
 
@@ -547,7 +558,8 @@ def create_app(*, dsn: str, verifier: identity.Verifier, bridge: llmdap.Bridge |
             limit = int(q.get("limit", feed.PAGE))
         except ValueError:
             raise BadRequest("limit must be an integer") from None
-        body = await run_in_threadpool(op_feed, dsn, actor, public_url, q.get("after"), limit)
+        body = await run_in_threadpool(op_feed, dsn, actor, public_url, q.get("after"), limit,
+                                       q.getlist("book") or None)
         # The ETag is a digest of what this caller sees: it changes with a new readable entry, never with another
         # reader's books. `private`: a shared cache must not give one reader's feed to another.
         headers = {"ETag": f'"{hashlib.sha256(body).hexdigest()[:32]}"', "Cache-Control": "private, no-cache"}
