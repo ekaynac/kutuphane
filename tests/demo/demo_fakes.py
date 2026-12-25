@@ -45,6 +45,7 @@ class FakeCore:
         self.ask_drops = 0  # the next asks whose reply is lost: the job is made, and the connection closes
         self.ask_jobs: dict[str, str] = {}  # idempotency key -> job id: a retry with the key gives the same job
         self.ask_status = 0  # when set, the next asks get this status and no job
+        self.ask_error = 0  # when set, the next ask makes its job and then answers with this status
         self.job_owner: dict[str, str] = {}  # job id -> token of the asker; Core answers 404 to everyone else
         core = self
 
@@ -128,6 +129,9 @@ class FakeCore:
                         core.ask_drops -= 1
                         self.close_connection = True
                         return None
+                    if core.ask_error:
+                        status, core.ask_error = core.ask_error, 0
+                        return self.reply(status, {"error": "upstream"})
                     return self.reply(200 if again else 202, {"job_id": job_id, "status": "queued"})
                 if self.path == "/v1/notes":
                     return self.reply(201, {"ref": "ajan-defteri@nt_x", "status": "created", "origin": "model"})
