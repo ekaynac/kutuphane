@@ -8,6 +8,10 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+## v1.2.0 (2026-12-25)
+
+A minor release for v1.1.1: images `ghcr.io/ekaynac/kutuphane:v1.2.0` and `ghcr.io/ekaynac/kutuphane-models:v1.2.0`. It adds the feed of book publications (`GET /v1/feed`). It has no migration, no new setting, no change to the compose files or to `deploy/nginx.conf`, and no breaking change: no existing tool, route, result key or error text changes. Only the publication time of new publications changes, as the entry below says. Upgrade as [install.md](install.md#upgrade) shows. A rollback to v1.1.1 needs no step other than the tag.
+
 ### New: a feed of book publications (#293)
 
 - `GET /v1/feed` is an Atom feed of the publications of the books that the token may read, oldest first, with no
