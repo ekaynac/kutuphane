@@ -65,6 +65,21 @@ jobs:
       - name: Build the model server image (no push)
         run: docker buildx build --file deploy/models/Dockerfile --tag kutuphane-models:ci deploy/models
 
+  # The PoC showcase package (demo/, #297). The Mega showcase runner pulls demo/ from main and installs it; this job
+  # makes sure that it can. deploy/demo_contract_check.py is an unchanged copy of the runner's contract check
+  # (sozlesme.py, contract v4, 2026-12-25); replace the copy when the contract changes.
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the demo package against the showcase contract
+        run: python3 deploy/demo_contract_check.py demo/
+      - name: Build the demo images (no push)
+        run: docker compose -f demo/compose.yml build
+
   # Runs only for a version tag, and only after the tests job passed on that tag (both suites and the contract
   # snapshot). It is the one job with write permission. No `latest` tag. The images are linux/amd64 and linux/arm64
   # (every wheel of both images exists for both: torch CPU, numpy, psycopg-binary, cryptography, ...).

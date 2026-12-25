@@ -8,6 +8,15 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+### New: a demo package for the PoC showcase (#297)
+
+- `demo/` is a small Kütüphane with made-up company data for the internal PoC showcase. It shows each feature on a
+  web page: cited answers, the library with acceptance records, the same question as two users, the model call log,
+  the agent journal, a signed package, the feed, erasure records, the MCP tools and health. Human acceptance is a
+  recorded example; the curator web pages are not part of the demo. The data resets every night.
+- The demo uses the released Core image and changes no product behaviour: no new tool, route, setting or migration.
+  See [demo/README.md](../../demo/README.md).
+
 ### New: a feed of book publications (#293)
 
 - `GET /v1/feed` is an Atom feed of the publications of the books that the token may read, oldest first, with no

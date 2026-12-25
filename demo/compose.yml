@@ -1,0 +1,77 @@
+# Kütüphane showcase demo (contract v3 of the Mega PoC runner). See demo/README.md.
+#   db   : Postgres with pgvector. Trust authentication on the private network of this project (no port is published).
+#          The data is in a tmpfs (contract v3: no volume), so it counts against the memory limit of `db`.
+#   core : Kütüphane v1.1.1 + the seed script. Listens on 8080 inside the network (the API) and on 8081 (the token
+#          files and hazir.json for `web`). Seeds itself, resets at 03:00.
+#   web  : the showcase page and its proxy. The only public service (port 8080, under DEMO_TABAN).
+# The runner gives LLMDAP_URL and KUTUPHANE_LLMDAP_KEY (a secret) to every service. Nothing secret is written here.
+# Memory limits: 512 MB + 768 MB + 256 MB = 1536 MB, under the 2 GB of the whole demo.
+services:
+  db:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM pgvector/pgvector:0.8.0-pg17
+    restart: unless-stopped
+    read_only: true
+    # The data is small (about 40 MB) and is made again at every seed, so durability settings are off.
+    command: ["postgres", "-c", "shared_buffers=48MB", "-c", "max_connections=40", "-c", "work_mem=4MB",
+              "-c", "maintenance_work_mem=48MB", "-c", "fsync=off", "-c", "synchronous_commit=off",
+              "-c", "full_page_writes=off", "-c", "wal_level=minimal", "-c", "max_wal_senders=0",
+              "-c", "max_wal_size=64MB", "-c", "min_wal_size=32MB"]
+    environment:
+      POSTGRES_USER: kutuphane
+      POSTGRES_DB: postgres
+      POSTGRES_HOST_AUTH_METHOD: trust
+    tmpfs:
+      - /var/lib/postgresql/data
+      - /var/run/postgresql
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kutuphane -d postgres"]
+      interval: 3s
+      retries: 40
+
+  core:
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    restart: unless-stopped   # the 03:00 reset ends the process with exit 0; `restart` brings it back and it seeds again
+    read_only: true
+    init: true
+    stop_grace_period: 30s
+    expose:
+      - "8080"
+      - "8081"
+    environment:
+      # Model routes of the LLMDAP bridge for the subject `poc-kutuphane` (chat, embeddings, rerank). The pinned
+      # model names must be the ones that the bridge route serves.
+      KUTUPHANE_LLMDAP_ROUTE: chat
+      KUTUPHANE_LLMDAP_EMBED_ROUTE: emb
+      KUTUPHANE_LLMDAP_RERANK_ROUTE: rerank-gpu
+      KUTUPHANE_ANSWER_MODEL: ${KUTUPHANE_ANSWER_MODEL:-nvidia/Qwen3.8-Flash-Next-NVFP4}
+      KUTUPHANE_EMBED_MODEL: ${KUTUPHANE_EMBED_MODEL:-BAAI/bge-m3}
+      KUTUPHANE_RERANK_MODEL: ${KUTUPHANE_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+      KUTUPHANE_NOTE_WRITES_PER_DAY: "100"   # visitors share one agent: keep the journal small
+      KUTUPHANE_JOB_WORKERS: "1"
+    mem_limit: 768m
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:   # healthy = seeded (hazir.json) and serving
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/hazir.json', timeout=5); urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5)"]
+      interval: 10s
+      start_period: 600s
+      retries: 3
+
+  web:
+    build:
+      context: ./web
+    restart: unless-stopped
+    read_only: true
+    environment:
+      CEKIRDEK_DOSYA_URL: http://core:8081/   # tokens, hazir.json, read-only database address (no shared volume)
+    mem_limit: 256m
+    depends_on:
+      core:
+        condition: service_started   # `web` answers 503 on {DEMO_TABAN}saglik until core has seeded

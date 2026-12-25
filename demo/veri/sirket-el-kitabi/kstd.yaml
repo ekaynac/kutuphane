@@ -1,0 +1,41 @@
+standard: kstd/0.3
+issuer: "Örnek Lojistik A.Ş. <kurumsal@ornek-lojistik.example>"
+issued: 2026-12-01
+rights:
+  license: LicenseRef-Ornek-Dahili
+  holder: "Örnek Lojistik A.Ş."
+  ai_use: {search: y, ai_input: y, train: n}
+  personal_data: no
+notices:
+  - "Kurgusal örnek veri: Örnek Lojistik A.Ş."
+items:
+  - path: "giris.md"
+    digest: sha256:de41961ddd3e6d21c33a74c4f1d39032073e9ebc6d190a2c07cb80d26cda7125
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "politika/bilgi-guvenligi.md"
+    digest: sha256:e699c5bc0c913ad25ba414d9a5e95b2dc6a4f3ebfff0323366e77edc698c0110
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "politika/harcirah.md"
+    digest: sha256:08c97af4d6c6960183e75df5177b7640781b199dce2ab2df3e3b503cc842afcb
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "politika/tedarikci-secimi.md"
+    digest: sha256:0c9fe277a8ec9ecc9d23990a09e45202d4f756f325fc786e46e8c0449e6a0630
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "politika/uzaktan-calisma.md"
+    digest: sha256:d96a908406c39e1528d36b8316a4357e5ba5258fef283ab6b705806d69aea181
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "politika/veri-saklama.md"
+    digest: sha256:7e777309b6b0a968649d1292a8daaa4b56c1be8c4fa3270173d72006a594ff8a
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"

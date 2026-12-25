@@ -1,0 +1,30 @@
+standard: kstd/0.3
+issuer: "Örnek Lojistik A.Ş. <kurumsal@ornek-lojistik.example>"
+issued: 2026-12-01
+rights:
+  license: LicenseRef-Ornek-Dahili
+  holder: "Örnek Lojistik A.Ş."
+  ai_use: {search: y, ai_input: y, train: n}
+  personal_data: no
+notices:
+  - "Kurgusal örnek veri: Örnek Lojistik A.Ş."
+items:
+  - path: "depo-sicaklik-alarmi.md"
+    digest: sha256:7a19fe2cc4d68da9dd43d6af3cfdd87f13e209ac14ef8699a072976612542718
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "kuyruk-tikanmasi.md"
+    digest: sha256:8407447adb1336948cf19204fc5158f38f2e34acc2bbe4c42a80cdccde411106
+    origin: assisted
+    valid_from: 2026-01-01
+    reviewed_by: "Mert Kaya <mert.kaya@ornek-lojistik.example>"
+  - path: "surum-yayini.md"
+    digest: sha256:5a959e27d8b18865cce9eeaeb0424aefb170f36e7b4039f0ddc10b3eae6d9012
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "yedekten-donus.md"
+    digest: sha256:0e7ca417f2be00f00746c1c85ab00ba22f9bf3d30f314226ec80fdcc25a0c1a5
+    origin: model
+    valid_from: 2026-01-01
