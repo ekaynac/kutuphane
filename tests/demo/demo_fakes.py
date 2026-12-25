@@ -41,6 +41,7 @@ class FakeCore:
         self.search_delay = 0.0  # seconds that GET /v1/search takes, to hold a slot of the web server
         self.job_state = "running"  # the status of every ask job
         self.ask_delay = 0.0  # seconds that POST /v1/ask takes
+        self.cancel_errors = 0  # the next cancels that fail with a 503
         self.job_owner: dict[str, str] = {}  # job id -> token of the asker; Core answers 404 to everyone else
         core = self
 
@@ -118,6 +119,9 @@ class FakeCore:
                 if self.path == "/v1/notes":
                     return self.reply(201, {"ref": "ajan-defteri@nt_x", "status": "created", "origin": "model"})
                 if self.path.startswith("/v1/jobs/"):  # cancel: a running job only stops when its worker sees it
+                    if core.cancel_errors:
+                        core.cancel_errors -= 1
+                        return self.reply(503, {"error": "busy"})
                     return self.reply(200, {"status": core.job_state})
                 return self.reply(404, {"error": "not found"})
 

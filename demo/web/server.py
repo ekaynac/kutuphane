@@ -166,7 +166,8 @@ class HeldJobs:
 
     def __init__(self):
         self.jobs: dict[str, tuple[str, float]] = {}  # job id -> (persona, time to cancel)
-        self.cancelled: set[str] = set()  # jobs that we asked Core to cancel
+        self.cancelled: set[str] = set()  # jobs whose cancel Core answered
+        self.cancelling: set[str] = set()  # cancels on the way, so that two checks do not send one twice
         self.lock = threading.Lock()
 
     def hold(self, job_id: str, persona: str) -> bool:
@@ -189,28 +190,41 @@ class HeldJobs:
 
     def reap(self) -> None:
         """Ask Core about every held job: free the slots of the jobs that ended or are gone, and cancel the jobs that
-        run too long (Core answers a cancel with the status of the job)."""
+        run too long (Core answers a cancel with the status of the job). A cancel that Core did not answer is sent
+        again at the next check."""
         now = time.monotonic()
         with self.lock:
             held = list(self.jobs.items())
-            due = {job_id for job_id, (_p, cancel_at) in held if now >= cancel_at} - self.cancelled
-            self.cancelled |= due
+            due = {job_id for job_id, (_p, cancel_at) in held if now >= cancel_at} - self.cancelled - self.cancelling
+            self.cancelling |= due
         for job_id, (persona, _c) in held:
-            if job_ended(job_id, persona, cancel=job_id in due):
+            cancel = job_id in due
+            ended, answered = job_check(job_id, persona, cancel)
+            if cancel:
+                with self.lock:
+                    self.cancelling.discard(job_id)
+                    if answered:
+                        self.cancelled.add(job_id)
+            if ended:
                 self.end(job_id, persona)
 
 
-def job_ended(job_id: str, persona: str, cancel: bool = False) -> bool:
-    """True when Core says that the job ended or is gone. With `cancel`, the job is cancelled first."""
+def job_check(job_id: str, persona: str, cancel: bool = False) -> tuple[bool, bool]:
+    """(ended, answered): whether Core says that the job ended or is gone, and whether Core answered at all.
+    With `cancel`, the job is cancelled first."""
     token = token_of(persona)
     if token is None:
-        return True  # the nightly reseed removed the jobs with the tokens
+        return True, True  # the nightly reseed removed the jobs with the tokens
     target = "/v1/jobs/" + urllib.parse.quote(job_id, safe="") + ("/cancel" if cancel else "")
     try:
         status, _h, data = core_call("POST" if cancel else "GET", target, token, b"" if cancel else None, timeout=3)
     except CoreError:
-        return False
-    return status == 404 or (status == 200 and json_field(data, "status") in JOB_ENDED)
+        return False, False
+    if status == 404:
+        return True, True
+    if status == 200:
+        return json_field(data, "status") in JOB_ENDED, True
+    return False, False
 
 
 HELD_JOBS = HeldJobs()

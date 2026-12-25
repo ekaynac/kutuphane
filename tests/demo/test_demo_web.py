@@ -417,6 +417,20 @@ def test_a_job_that_runs_too_long_is_cancelled_and_keeps_its_slot_until_it_stops
     assert len(web.core.log) == 2  # one cancel is enough
 
 
+def test_a_cancel_that_fails_is_sent_again(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", JOB_CANCEL_SECONDS="0.3")
+    web.core.cancel_errors = 1
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+    time.sleep(0.4)
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # the cancel got a 503
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 429  # sent again; Core still runs the job
+    assert [e["path"] for e in web.core.log] == ["/v1/ask"] + ["/v1/jobs/jb_1/cancel"] * 2
+    assert web.get("api/k/misafir/v1/search?q=c")[0] == 429  # answered once: no third cancel
+    assert len(web.core.log) == 3
+    web.core.job_state = "cancelled"
+    assert web.get("api/k/misafir/v1/search?q=d")[0] == 200
+
+
 def test_a_job_keeps_its_slot_when_the_visitor_hangs_up(fresh):
     web = fresh(MODEL_CONCURRENCY="1")
     web.core.ask_delay = 0.3
