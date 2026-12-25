@@ -24,7 +24,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 log = logging.getLogger("vitrin")
 
@@ -166,11 +166,15 @@ class HeldJobs:
     it stops; Core fails a job whose worker stops, so no slot is held for ever.
 
     One thread asks Core about the held jobs every JOB_CHECK_SECONDS, whatever the traffic. A visitor request never
-    asks Core about a job that is not its own: when all slots are taken, the answer is 429 at once."""
+    asks Core about a job that is not its own: when all slots are taken, the answer is 429 at once.
+
+    An ask whose reply from Core was lost also keeps its slot: Core may have made the job. The check thread sends the
+    same ask again (same idempotency key) to learn the job, and cancels it, because nobody waits for its answer."""
 
     def __init__(self):
         self.jobs: dict[str, tuple[str, float]] = {}  # job id -> (persona, time to cancel)
         self.cancelled: set[str] = set()  # jobs whose cancel Core answered
+        self.lost: dict[str, tuple[str, bytes]] = {}  # idempotency key -> (persona, body) of an ask with no reply
         self.lock = threading.Lock()
 
     def start(self) -> None:
@@ -183,6 +187,36 @@ class HeldJobs:
                 self.reap()
             except Exception:  # the next round tries again
                 log.exception("job check failed")
+
+    def hold_lost(self, persona: str, body: bytes) -> bool:
+        """Keep the caller's slot for an ask that Core may have taken. False when the body has no idempotency key."""
+        key = json_field(body, "idempotency_key")
+        if not isinstance(key, str):
+            return False
+        with self.lock:
+            self.lost[key] = (persona, body)
+        return True
+
+    def find_lost(self, key: str, persona: str, body: bytes) -> None:
+        """Send a lost ask again. Core gives the job of the first ask, or makes the job now; it is cancelled in the
+        next step. A refusal frees the slot (Core made no job); no answer or a 5xx keeps it for the next round."""
+        token = token_of(persona)
+        if token is None:
+            return
+        try:
+            status, _h, data = core_call("POST", "/v1/ask", token, body, timeout=3)
+        except CoreError:
+            return
+        if status >= 500:
+            return
+        job_id = json_field(data, "job_id") if status in (200, 202) else None
+        with self.lock:
+            del self.lost[key]
+            keep = isinstance(job_id, str) and job_id not in self.jobs
+            if keep:
+                self.jobs[job_id] = (persona, 0.0)  # cancel it now: the visitor got an error, not the job
+        if not keep:
+            MODEL_SLOTS.release()
 
     def hold(self, job_id: str, persona: str) -> bool:
         """Keep the caller's slot for the job. False when the job has a slot already: a retry gives the same job."""
@@ -206,6 +240,10 @@ class HeldJobs:
         """One round of the check thread: ask Core about every held job, free the slots of the jobs that ended or are
         gone, and cancel the jobs that run too long (Core answers a cancel with the status of the job). A cancel that
         Core did not answer is sent again in the next round."""
+        with self.lock:
+            lost = list(self.lost.items())
+        for key, (persona, body) in lost:
+            self.find_lost(key, persona, body)
         now = time.monotonic()
         with self.lock:
             held = list(self.jobs.items())
@@ -225,7 +263,7 @@ def job_check(job_id: str, persona: str, cancel: bool = False) -> tuple[bool, bo
     With `cancel`, the job is cancelled first."""
     token = token_of(persona)
     if token is None:
-        return True, True  # the nightly reseed removed the jobs with the tokens
+        return False, False  # no proof that the job ended; after a reseed, Core answers the new token with 404
     target = "/v1/jobs/" + urllib.parse.quote(job_id, safe="") + ("/cancel" if cancel else "")
     try:
         status, _h, data = core_call("POST" if cancel else "GET", target, token, b"" if cancel else None, timeout=3)
@@ -821,7 +859,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         held = False
         try:
-            reply = self.ask_core(method, persona, path, query, body)
+            try:
+                reply = self.ask_core(method, persona, path, query, body)
+            except CoreError as exc:
+                log.warning("core call failed: %s %s: %s", method, path, exc)
+                if slot and (method, path) == ("POST", "ask"):
+                    held = HELD_JOBS.hold_lost(persona, body)  # Core may have taken the job
+                self.fail(502, "the library core did not answer")
+                return
             if reply is not None:
                 status, head, data = reply
                 held = self.track_job(method, persona, path, status, data)  # before the write, which can fail
@@ -856,18 +901,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def ask_core(self, method: str, persona: str, path: str, query: str,
                  body: bytes | None) -> tuple[int, dict, bytes] | None:
-        """The reply of Core to the request, or None when the visitor got an error from us instead."""
+        """The reply of Core to the request, or None when the visitor got an error from us instead. CoreError when
+        Core gave no reply."""
         token = token_of(persona)
         if token is None:
             self.fail(503, "Demo verisi hazırlanıyor; birkaç dakika sonra yeniden dene.")
             return None
         target = "/v1/" + urllib.parse.quote(path, safe="/") + (f"?{query}" if query else "")
-        try:
-            status, head, data = core_call(method, target, token, body)
-        except CoreError as exc:
-            log.warning("core call failed: %s %s: %s", method, path, exc)
-            self.fail(502, "the library core did not answer")
-            return None
+        status, head, data = core_call(method, target, token, body)
         if status in (401, 503):
             drop_seed_cache()
         if status == 401:  # our own token is stale; the visitor did nothing wrong
@@ -903,7 +944,8 @@ class Handler(BaseHTTPRequestHandler):
                                          and all(isinstance(b, str) and re.fullmatch(SLUG, b) for b in book)):
                 self.fail(400, "book must be a list of book slugs")
                 return None
-            clean = {"question": question.strip(), "background": True}  # a background job: no call waits for a model
+            clean = {"question": question.strip(), "background": True,  # a background job: no call waits for a model
+                     "idempotency_key": f"demo-{uuid4().hex}"}  # finds the job again when the reply of Core is lost
             if book:
                 clean["book"] = book
             return json.dumps(clean).encode()

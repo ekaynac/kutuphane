@@ -37,7 +37,7 @@ Anything not listed gets `403`. The path is decoded once, and that one value is 
 |---|---|---|
 | GET | `books`, `books/{book}/files`, `files/{book}/{content_id}/{path}` | A file is sent as `text/plain` with `Content-Security-Policy: sandbox`. |
 | GET | `search`, `citation`, `answers/{id}`, `jobs/{id}`, `jobs/{id}/result`, `feed`, `notes`, `notes/{book}/{nt_…}/neighbours`, `whoami` | |
-| POST | `ask` | The body is rebuilt from `question` and `book`. The server sets `background: true`, so no call waits for a model. |
+| POST | `ask` | The body is rebuilt from `question` and `book`. The server sets `background: true`, so no call waits for a model, and its own `idempotency_key`. |
 | POST | `jobs/{id}/cancel` | No body. |
 | POST | `notes` | Only for persona `asistan`. The body is rebuilt from `kind`, `text` and `origin`. The server sets `book` to the journal. |
 
@@ -45,7 +45,8 @@ Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core ca
 `ASK_PER_MINUTE` calls per minute and at most `MODEL_CONCURRENCY` calls at the same time. An `ask` job keeps its call until
 Core says that the job ended or is gone: a poll of the asking persona, or a check that one thread makes every
 `JOB_CHECK_SECONDS`. A job that runs longer than `JOB_CANCEL_SECONDS` is cancelled and keeps its call until it stops. When
-all calls are taken, the answer is `429` at once, with no call to Core. Visitors also share `NOTES_PER_HOUR`
+all calls are taken, the answer is `429` at once, with no call to Core. When the reply of Core to an `ask` is lost, the call
+stays taken: the check thread sends the same `ask` again (same key) to find the job, and cancels it. Visitors also share `NOTES_PER_HOUR`
 notes per hour (the gateway hides client addresses). Other routes have no limit.
 
 ## Seed files

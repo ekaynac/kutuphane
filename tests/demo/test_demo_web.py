@@ -290,6 +290,8 @@ def test_ask_body_is_rebuilt_as_a_background_job(web):
                                                      "book": ["sirket-el-kitabi"], "idempotency_key": "x" * 10})
     assert status == 202 and json.loads(body)["job_id"] == "jb_1"
     sent = json.loads(web.core.log[-1]["body"])
+    key = sent.pop("idempotency_key")  # our own key, never the visitor's
+    assert key.startswith("demo-") and key != "x" * 10
     assert sent == {"question": "Merhaba?", "background": True, "book": ["sirket-el-kitabi"]}
     assert web.core.log[-1]["token"] == "tok-ayse"
 
@@ -436,6 +438,33 @@ def test_a_cancel_that_fails_is_sent_again(fresh):
     web.core.job_state = "cancelled"
     time.sleep(0.3)
     assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+
+
+def test_a_job_keeps_its_slot_while_the_tokens_cannot_be_read(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+    web.seed.offline = True
+    time.sleep(0.4)  # the check thread cannot ask Core: no token
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # not 503: the slot is still taken
+    web.seed.offline = False
+    web.core.job_state = "succeeded"
+    time.sleep(0.4)
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+
+
+def test_a_lost_ask_reply_keeps_the_slot_and_the_job_is_found_and_cancelled(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    web.core.ask_drops = 1  # Core makes the job, and its reply is lost
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 502
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core may run the job
+    time.sleep(0.5)
+    asks = [json.loads(e["body"])["idempotency_key"] for e in web.core.log if e["path"] == "/v1/ask"]
+    assert len(asks) == 2 and asks[0] == asks[1]  # sent again with the same key: Core gives the same job
+    assert web.core.log[-1]["path"] == "/v1/jobs/jb_1/cancel"  # nobody waits for its answer
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 429  # Core still runs it after the cancel
+    web.core.job_state = "cancelled"
+    time.sleep(0.3)
+    assert web.get("api/k/misafir/v1/search?q=c")[0] == 200
 
 
 def test_a_job_keeps_its_slot_when_the_visitor_hangs_up(fresh):

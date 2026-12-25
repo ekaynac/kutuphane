@@ -42,6 +42,8 @@ class FakeCore:
         self.job_state = "running"  # the status of every ask job
         self.ask_delay = 0.0  # seconds that POST /v1/ask takes
         self.cancel_errors = 0  # the next cancels that fail with a 503
+        self.ask_drops = 0  # the next asks whose reply is lost: the job is made, and the connection closes
+        self.ask_keys: set[str] = set()  # idempotency keys of the jobs made
         self.job_owner: dict[str, str] = {}  # job id -> token of the asker; Core answers 404 to everyone else
         core = self
 
@@ -115,7 +117,14 @@ class FakeCore:
                 if self.path == "/v1/ask":  # always the same job, as for a retry with the same key
                     time.sleep(core.ask_delay)
                     core.job_owner["jb_1"] = token
-                    return self.reply(202, {"job_id": "jb_1", "status": "queued"})
+                    key = json.loads(raw or b"{}").get("idempotency_key")
+                    again = key in core.ask_keys
+                    core.ask_keys.add(key)
+                    if core.ask_drops:
+                        core.ask_drops -= 1
+                        self.close_connection = True
+                        return None
+                    return self.reply(200 if again else 202, {"job_id": "jb_1", "status": "queued"})
                 if self.path == "/v1/notes":
                     return self.reply(201, {"ref": "ajan-defteri@nt_x", "status": "created", "origin": "model"})
                 if self.path.startswith("/v1/jobs/"):  # cancel: a running job only stops when its worker sees it
