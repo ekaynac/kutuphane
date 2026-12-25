@@ -40,6 +40,7 @@ class FakeCore:
         self.feed = True
         self.search_delay = 0.0  # seconds that GET /v1/search takes, to hold a slot of the web server
         self.job_state = "running"  # the status of every ask job
+        self.ask_delay = 0.0  # seconds that POST /v1/ask takes
         self.job_owner: dict[str, str] = {}  # job id -> token of the asker; Core answers 404 to everyone else
         core = self
 
@@ -111,12 +112,13 @@ class FakeCore:
                     return self.reply(401, {"error": "unauthenticated"})
                 core.log.append({"path": self.path, "body": raw.decode(), "token": token})
                 if self.path == "/v1/ask":  # always the same job, as for a retry with the same key
+                    time.sleep(core.ask_delay)
                     core.job_owner["jb_1"] = token
                     return self.reply(202, {"job_id": "jb_1", "status": "queued"})
                 if self.path == "/v1/notes":
                     return self.reply(201, {"ref": "ajan-defteri@nt_x", "status": "created", "origin": "model"})
-                if self.path.startswith("/v1/jobs/"):
-                    return self.reply(200, {"status": "cancelled"})
+                if self.path.startswith("/v1/jobs/"):  # cancel: a running job only stops when its worker sees it
+                    return self.reply(200, {"status": core.job_state})
                 return self.reply(404, {"error": "not found"})
 
         self.server = _Server(Handler)

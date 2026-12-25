@@ -6,6 +6,7 @@ read the database are only checked where they refuse before a connection (no DSN
 import http.client
 import json
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -405,12 +406,30 @@ def test_a_poll_by_the_asker_frees_the_slot_and_a_poll_by_another_does_not(fresh
     assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
 
 
-def test_an_ask_job_keeps_its_slot_for_a_limited_time(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_HOLD_SECONDS="0.3")
+def test_a_job_that_runs_too_long_is_cancelled_and_keeps_its_slot_until_it_stops(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", JOB_CANCEL_SECONDS="0.3")
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
-    time.sleep(0.4)  # nobody polls, and Core still says "running"
+    time.sleep(0.4)  # nobody polls
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core still runs the job after the cancel
+    assert [e["path"] for e in web.core.log] == ["/v1/ask", "/v1/jobs/jb_1/cancel"]
+    web.core.job_state = "cancelled"
     assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+    assert len(web.core.log) == 2  # one cancel is enough
+
+
+def test_a_job_keeps_its_slot_when_the_visitor_hangs_up(fresh):
+    web = fresh(MODEL_CONCURRENCY="1")
+    web.core.ask_delay = 0.3
+    body = json.dumps({"question": "q"}).encode()
+    s = socket.create_connection(("127.0.0.1", web.port))
+    s.sendall(f"POST {BASE}api/k/ayse/v1/ask HTTP/1.1\r\nHost: 127.0.0.1:{web.port}\r\n"
+              f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+    time.sleep(0.1)  # the web server reads the request and waits for Core
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    s.close()  # a reset: the 202 of Core cannot reach the visitor
+    time.sleep(0.5)
+    assert [e["path"] for e in web.core.log] == ["/v1/ask"]  # Core took the job, and the model works on it
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
 
 
 def test_a_retry_of_the_same_job_does_not_keep_a_second_slot(fresh):

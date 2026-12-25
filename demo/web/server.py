@@ -48,7 +48,7 @@ MAX_QUERY = 4096
 CORE_TIMEOUT = 30               # seconds; long answers use a background job, so no call waits for a model
 ASK_PER_MINUTE = int(os.environ.get("ASK_PER_MINUTE", "20"))  # model calls per minute: search and ask together
 MODEL_CONCURRENCY = int(os.environ.get("MODEL_CONCURRENCY", "4"))  # model calls at the same time
-JOB_HOLD_SECONDS = float(os.environ.get("JOB_HOLD_SECONDS", "300"))  # longest time one ask job keeps its model slot
+JOB_CANCEL_SECONDS = float(os.environ.get("JOB_CANCEL_SECONDS", "300"))  # an ask job that runs longer is cancelled
 JOB_ENDED = {"succeeded", "failed", "cancelled"}
 NOTES_PER_HOUR = int(os.environ.get("NOTES_PER_HOUR", "30"))
 
@@ -161,10 +161,12 @@ def json_field(data: bytes, key: str):
 
 class HeldJobs:
     """Background ask jobs. The model works after Core answered 202, so each job keeps its model slot until Core says
-    that the job ended or is gone, or until JOB_HOLD_SECONDS pass (a visitor who closes the tab never polls)."""
+    that the job ended or is gone. A job that runs longer than JOB_CANCEL_SECONDS is cancelled, and keeps its slot until
+    it stops; Core fails a job whose worker stops, so no slot is held for ever."""
 
     def __init__(self):
-        self.jobs: dict[str, tuple[str, float]] = {}  # job id -> (persona, time to let go)
+        self.jobs: dict[str, tuple[str, float]] = {}  # job id -> (persona, time to cancel)
+        self.cancelled: set[str] = set()  # jobs that we asked Core to cancel
         self.lock = threading.Lock()
 
     def hold(self, job_id: str, persona: str) -> bool:
@@ -172,7 +174,7 @@ class HeldJobs:
         with self.lock:
             if job_id in self.jobs:
                 return False
-            self.jobs[job_id] = (persona, time.monotonic() + JOB_HOLD_SECONDS)
+            self.jobs[job_id] = (persona, time.monotonic() + JOB_CANCEL_SECONDS)
             return True
 
     def end(self, job_id: str, persona: str) -> None:
@@ -182,24 +184,30 @@ class HeldJobs:
             if held is None or held[0] != persona:
                 return
             del self.jobs[job_id]
+            self.cancelled.discard(job_id)
         MODEL_SLOTS.release()
 
     def reap(self) -> None:
-        """Ask Core about every held job and free the slots of the jobs that ended, are gone, or were held too long."""
+        """Ask Core about every held job: free the slots of the jobs that ended or are gone, and cancel the jobs that
+        run too long (Core answers a cancel with the status of the job)."""
         now = time.monotonic()
         with self.lock:
             held = list(self.jobs.items())
-        for job_id, (persona, until) in held:
-            if now >= until or job_ended(job_id, persona):
+            due = {job_id for job_id, (_p, cancel_at) in held if now >= cancel_at} - self.cancelled
+            self.cancelled |= due
+        for job_id, (persona, _c) in held:
+            if job_ended(job_id, persona, cancel=job_id in due):
                 self.end(job_id, persona)
 
 
-def job_ended(job_id: str, persona: str) -> bool:
+def job_ended(job_id: str, persona: str, cancel: bool = False) -> bool:
+    """True when Core says that the job ended or is gone. With `cancel`, the job is cancelled first."""
     token = token_of(persona)
     if token is None:
         return True  # the nightly reseed removed the jobs with the tokens
+    target = "/v1/jobs/" + urllib.parse.quote(job_id, safe="") + ("/cancel" if cancel else "")
     try:
-        status, _h, data = core_call("GET", "/v1/jobs/" + urllib.parse.quote(job_id, safe=""), token, timeout=3)
+        status, _h, data = core_call("POST" if cancel else "GET", target, token, b"" if cancel else None, timeout=3)
     except CoreError:
         return False
     return status == 404 or (status == 200 and json_field(data, "status") in JOB_ENDED)
@@ -788,9 +796,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         held = False
         try:
-            reply = self.forward(method, persona, path, query, body)
+            reply = self.ask_core(method, persona, path, query, body)
             if reply is not None:
-                held = self.track_job(method, persona, path, *reply)
+                status, head, data = reply
+                held = self.track_job(method, persona, path, status, data)  # before the write, which can fail
+                self.send_core_reply(path, status, head, data)
         finally:
             if slot and not held:
                 MODEL_SLOTS.release()
@@ -821,8 +831,9 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def forward(self, method: str, persona: str, path: str, query: str, body: bytes | None) -> tuple[int, bytes] | None:
-        """Send the request to Core and its reply to the visitor. The reply of Core, or None when Core gave none."""
+    def ask_core(self, method: str, persona: str, path: str, query: str,
+                 body: bytes | None) -> tuple[int, dict, bytes] | None:
+        """The reply of Core to the request, or None when the visitor got an error from us instead."""
         token = token_of(persona)
         if token is None:
             self.fail(503, "Demo verisi hazırlanıyor; birkaç dakika sonra yeniden dene.")
@@ -839,12 +850,14 @@ class Handler(BaseHTTPRequestHandler):
         if status == 401:  # our own token is stale; the visitor did nothing wrong
             self.fail(503, "Demo verisi şu an yenileniyor; birkaç dakika sonra yeniden dene.")
             return None
+        return status, head, data
+
+    def send_core_reply(self, path: str, status: int, head: dict, data: bytes) -> None:
         extra = {k: v for k, v in head.items() if k in PASS_HEADERS and k != "content-type"}
         ctype = head.get("content-type", "application/octet-stream")
         if path.startswith("files/") and status == 200:  # a file body is shown as text, never run or rendered
             ctype, extra["Content-Security-Policy"] = "text/plain; charset=utf-8", "sandbox"
         self.send_bytes(status, data, ctype, extra)
-        return status, data
 
     def checked_body(self, persona: str, path: str, raw: bytes) -> bytes | None:
         """The body of a POST, rebuilt from fields that we accept. Anything else is refused."""
