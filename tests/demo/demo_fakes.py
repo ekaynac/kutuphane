@@ -47,7 +47,7 @@ class FakeCore:
         self.ask_unauthorized = False  # asks get 401: Core checks the token before it looks at the ask
         self.ask_limit = False  # the open-job limit: a new key gets 429; a known key still gets its job (Core order)
         self.ask_jobs: dict[str, str] = {}  # idempotency key -> job id: a retry with the key gives the same job
-        self.ask_error = 0  # when set, the next ask makes its job and then answers with this status
+        self.ask_bad_reply: tuple | None = None  # (status, body): the next ask makes its job and then answers this
         self.job_owner: dict[str, str] = {}  # job id -> token of the asker; Core answers 404 to everyone else
         core = self
 
@@ -137,9 +137,9 @@ class FakeCore:
                         core.ask_drops -= 1
                         self.close_connection = True
                         return None
-                    if core.ask_error:
-                        status, core.ask_error = core.ask_error, 0
-                        return self.reply(status, {"error": "upstream"})
+                    if core.ask_bad_reply:
+                        (status, body), core.ask_bad_reply = core.ask_bad_reply, None
+                        return self.reply(status, body)
                     return self.reply(200 if again else 202, {"job_id": job_id, "status": "queued"})
                 if self.path == "/v1/notes":
                     return self.reply(201, {"ref": "ajan-defteri@nt_x", "status": "created", "origin": "model"})

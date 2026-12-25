@@ -876,17 +876,18 @@ class Handler(BaseHTTPRequestHandler):
                 MODEL_SLOTS.release()
 
     def track_job(self, method: str, persona: str, path: str, status: int, data: bytes, body: bytes | None) -> bool:
-        """True when an ask keeps the slot of this request: Core took the job (202), or a 5xx leaves it open whether
-        Core made one (then it is an ask with a lost reply). A 4xx refused this request, so there is no job. A reply
-        that shows that a job ended frees the slot of that job."""
+        """True when an ask keeps the slot of this request. A 2xx with a job id holds that job. Only a 4xx proves that
+        Core made no job (it refused this request). Any other reply (5xx, a 2xx without a job id, a broken body)
+        leaves it open, so the ask is handled as one with a lost reply. A reply that shows that a job ended frees the
+        slot of that job."""
         if (method, path) == ("POST", "ask"):
-            if status >= 500:
-                return HELD_JOBS.hold_lost(persona, body or b"")
-            job_id = json_field(data, "job_id") if status == 202 else None
-            if not isinstance(job_id, str):
+            job_id = json_field(data, "job_id") if 200 <= status < 300 else None
+            if isinstance(job_id, str):
+                HELD_JOBS.hold(job_id, persona)
+                return True
+            if 400 <= status < 500:
                 return False
-            HELD_JOBS.hold(job_id, persona)
-            return True
+            return HELD_JOBS.hold_lost(persona, body or b"")
         parts = path.split("/")
         if parts[0] == "jobs" and len(parts) >= 2:
             if status == 404 or (status == 200 and (parts[-1] == "result" or json_field(data, "status") in JOB_ENDED)):

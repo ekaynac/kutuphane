@@ -453,14 +453,19 @@ def test_a_job_keeps_its_slot_while_the_tokens_cannot_be_read(fresh):
     assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
 
 
-@pytest.mark.parametrize("lose", ["drop", 500, 503])
+# Core makes the job, and then the web server cannot learn it from the reply
+UNCLEAR_REPLIES = {"500": (500, {"error": "upstream"}), "503": (503, {"error": "upstream"}),
+                   "202 broken JSON": (202, b"{not json"), "202 no job id": (202, {"status": "queued"})}
+
+
+@pytest.mark.parametrize("lose", ["drop", *UNCLEAR_REPLIES])
 def test_a_lost_ask_reply_keeps_the_slot_and_the_job_is_found_and_cancelled(fresh, lose):
     web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
     if lose == "drop":
-        web.core.ask_drops = 1  # Core makes the job, and its reply is lost
+        web.core.ask_drops = 1  # the connection closes with no reply
     else:
-        web.core.ask_error = lose  # Core makes the job, and then a 5xx says nothing about it
-    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == (502 if lose == "drop" else lose)
+        web.core.ask_bad_reply = UNCLEAR_REPLIES[lose]
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == (502 if lose == "drop" else UNCLEAR_REPLIES[lose][0])
     assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core may run the job
     time.sleep(0.5)
     asks = [json.loads(e["body"])["idempotency_key"] for e in web.core.log if e["path"] == "/v1/ask"]
