@@ -2,6 +2,7 @@
 free port. The web server under test runs as a subprocess and sees them only over HTTP."""
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ATOM = """<?xml version="1.0" encoding="utf-8"?>
@@ -37,6 +38,7 @@ class FakeCore:
         self.valid: set[str] = set()
         self.healthy = True
         self.feed = True
+        self.search_delay = 0.0  # seconds that GET /v1/search takes, to hold a slot of the web server
         core = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -71,6 +73,9 @@ class FakeCore:
                 core.calls.append({"path": self.path, "token": token})
                 if self.path.startswith("/v1/whoami"):
                     return self.reply(200, {"principal": f"user:{token[4:]}"})  # never echo the token
+                if self.path.startswith("/v1/search"):
+                    time.sleep(core.search_delay)
+                    return self.reply(200, {"results": []})
                 if self.path.startswith("/v1/books"):
                     return self.reply(200, {"books": []})
                 if self.path.startswith("/v1/feed"):

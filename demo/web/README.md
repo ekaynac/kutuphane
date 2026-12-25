@@ -31,7 +31,7 @@ Personas: `ayse`, `misafir`, `asistan`, `kurator`. Any other name gives `404`.
 
 ### Allow-list of the proxy
 
-Anything not listed gets `403`. A path with `.`, `..` or an empty segment gets `403`.
+Anything not listed gets `403`. The path is decoded once, and that one value is used for every decision and is the path sent to Core. A path with an encoded slash, a second layer of encoding (`%25…`), a control character, a backslash, or a `.`, `..` or empty segment gets `403`.
 
 | Method | Core path | Note |
 |---|---|---|
@@ -41,8 +41,9 @@ Anything not listed gets `403`. A path with `.`, `..` or an empty segment gets `
 | POST | `jobs/{id}/cancel` | No body. |
 | POST | `notes` | Only for persona `asistan`. The body is rebuilt from `kind`, `text` and `origin`. The server sets `book` to the journal. |
 
-Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core call timeout 30 s. Visitors share
-`ASK_PER_MINUTE` questions per minute and `NOTES_PER_HOUR` notes per hour (the gateway hides client addresses).
+Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core call timeout 30 s. The routes that call a model (`search` and `ask`) share
+`ASK_PER_MINUTE` calls per minute and at most `MODEL_CONCURRENCY` calls at the same time. Visitors also share `NOTES_PER_HOUR`
+notes per hour (the gateway hides client addresses). Other routes have no limit.
 
 ## Seed files
 
@@ -75,7 +76,8 @@ does not stop the package story.
 | `DOSYA_ONBELLEK_SN` | `10` | Seconds that a seed file is kept. |
 | `PAKET_KITAP` | `tedarikci-paketi` | Book of the sample package. |
 | `DEFTER` | `ajan-defteri` | Journal for the notes of the agent. |
-| `ASK_PER_MINUTE`, `NOTES_PER_HOUR` | `20`, `30` | Shared limits. |
+| `ASK_PER_MINUTE`, `NOTES_PER_HOUR` | `20`, `30` | Shared limits (`ASK_PER_MINUTE` counts `search` and `ask` together). |
+| `MODEL_CONCURRENCY` | `4` | Model calls (`search`, `ask`) at the same time. |
 
 ## Change the text
 

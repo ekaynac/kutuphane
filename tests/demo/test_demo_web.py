@@ -8,6 +8,7 @@ import json
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -222,7 +223,8 @@ def test_token_file_gone_is_503_not_a_core_call(web):
 @pytest.mark.parametrize("path", [
     "admin", "books/x", "packages/1", "files", "health", "whoami/x", "books/ik-el-kitabi", "answers", "jobs",
     "books/../notes", "books/ik/files/..", "notes/%2e%2e/x", "jobs//result", "files/b/c/..%2fx", "files/b/c/%2e%2e/x",
-    "books/ik\\files", "notes/ik/nt_abc/neighbours"])
+    "books/ik\\files", "notes/ik/nt_abc/neighbours", "books%2ffiles", "jobs%2fjb_1", "files/b/c/a%2fb",
+    "books/%252e%252e", "books%00"])
 def test_disallowed_get_is_403(web, path):
     assert web.get(f"api/k/ayse/v1/{path}")[0] == 403
     assert not web.core.calls
@@ -255,6 +257,28 @@ def test_allowed_routes_pass_the_query_through(web):
                  "notes?book=ajan-defteri", "jobs/jb_1", "jobs/jb_1/result", "answers/a1", "files/ok/ct_1/a/b.md"):
         assert web.get(f"api/k/ayse/v1/{path}")[0] != 403, path
     assert "/v1/search?q=a&k=3" in [c["path"] for c in web.core.calls]
+
+
+# One decision per request: the path is decoded once, and that value is checked, validated and forwarded.
+
+@pytest.mark.parametrize("path", ["not%65s", "%6eotes", "n%6fte%73", "%6E%6F%74%65%73", "not%2565s"])
+@pytest.mark.parametrize("persona", ["ayse", "misafir", "kurator"])
+def test_encoded_notes_path_is_no_way_around_the_persona_check(web, persona, path):
+    assert web.post(f"api/k/{persona}/v1/{path}", {"kind": "finding", "text": "bir not"})[0] == 403
+    assert not web.core.log
+
+
+def test_the_assistant_with_an_encoded_path_is_treated_like_the_plain_path(web):
+    status, _, _ = web.post("api/k/asistan/v1/not%65s", {"kind": "finding", "text": "bir not"})
+    assert status == 201
+    assert [(e["path"], e["token"]) for e in web.core.log] == [("/v1/notes", "tok-asistan")]  # the canonical path
+    assert web.post("api/k/asistan/v1/not%2565s", {"kind": "finding", "text": "x"})[0] == 403  # double encoding
+
+
+def test_core_gets_the_canonical_path(web):
+    assert web.get("api/k/ayse/v1/books/ik%2del-kitabi/files")[0] != 403
+    assert web.get("api/k/ayse/v1/files/ok/ct_1/%C4%B1%20a.md")[0] == 200
+    assert [c["path"] for c in web.core.calls] == ["/v1/books/ik-el-kitabi/files", "/v1/files/ok/ct_1/%C4%B1%20a.md"]
 
 
 # --- POST bodies ---------------------------------------------------------------------------------------------
@@ -326,6 +350,40 @@ def test_visitors_share_a_rate_limit(fresh):
     note = {"kind": "finding", "text": "n"}
     assert [web.post("api/k/asistan/v1/notes", note)[0] for _ in range(3)] == [201, 201, 429]
     assert len(web.core.log) == 4  # a refused request never reached Core
+
+
+def test_search_and_ask_share_the_model_budget(fresh):
+    web = fresh(ASK_PER_MINUTE="3")
+    assert web.get("api/k/ayse/v1/search?q=a")[0] == 200
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200   # another persona, the same budget
+    assert web.get("api/k/ayse/v1/search?q=c")[0] == 429
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 429
+    assert [c["path"] for c in web.core.calls] == ["/v1/search?q=a", "/v1/search?q=b"]  # nothing past the budget
+    assert len(web.core.log) == 1
+    for path in ("books", "citation?handle=x", "notes", "feed", "whoami", "files/ok/ct_1/a.md"):  # these stay free
+        assert web.get(f"api/k/ayse/v1/{path}")[0] != 429
+
+
+def test_a_refused_ask_does_not_use_the_budget(fresh):
+    web = fresh(ASK_PER_MINUTE="1")
+    assert web.post("api/k/ayse/v1/ask", {"question": ""})[0] == 400
+    assert web.post("api/k/ayse/v1/ask", raw=b"nope")[0] == 400
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+
+
+def test_only_a_few_model_calls_run_at_once(fresh):
+    web = fresh(MODEL_CONCURRENCY="1")
+    web.core.search_delay = 0.6
+    slow = {}
+    thread = threading.Thread(target=lambda: slow.update(status=web.get("api/k/ayse/v1/search?q=slow")[0]))
+    thread.start()
+    time.sleep(0.25)
+    assert web.get("api/k/misafir/v1/search?q=second")[0] == 429
+    assert web.get("api/k/ayse/v1/books")[0] == 200  # other routes are not held up
+    thread.join()
+    assert slow["status"] == 200
+    assert web.get("api/k/ayse/v1/search?q=after")[0] == 200  # the slot is free again
 
 
 # --- what Core sends back ------------------------------------------------------------------------------------

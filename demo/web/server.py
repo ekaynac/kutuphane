@@ -46,7 +46,8 @@ MAX_BODY = 16 * 1024            # a request body from the browser
 MAX_UPSTREAM = 4 * 1024 * 1024  # a Core response that we pass on
 MAX_QUERY = 4096
 CORE_TIMEOUT = 30               # seconds; long answers use a background job, so no call waits for a model
-ASK_PER_MINUTE = int(os.environ.get("ASK_PER_MINUTE", "20"))
+ASK_PER_MINUTE = int(os.environ.get("ASK_PER_MINUTE", "20"))  # model calls per minute: search and ask together
+MODEL_CONCURRENCY = int(os.environ.get("MODEL_CONCURRENCY", "4"))  # model calls at the same time
 NOTES_PER_HOUR = int(os.environ.get("NOTES_PER_HOUR", "30"))
 
 NOTE_KINDS = ("finding", "decision_proposal", "dead_end", "convention", "lesson", "test_result")
@@ -84,15 +85,29 @@ ALLOWED = (
 )
 
 
+def canonical_path(raw: str) -> str | None:
+    """The Core path below /v1/ that every later step uses: decoded once, and nothing else. None when the path is not
+    clean: an encoded slash, a second layer of encoding (a `%` left after the decode), bytes that are not UTF-8, a
+    control character or backslash, or an empty, `.` or `..` segment. Authorization, body checks and the forwarded
+    request all use this one value, so they cannot disagree about what the request is."""
+    if "%2f" in raw.lower():
+        return None
+    try:
+        path = urllib.parse.unquote(raw, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if "%" in path or any(ord(c) < 32 or c == "\\" for c in path):
+        return None
+    if any(seg in ("", ".", "..") for seg in path.split("/")):
+        return None
+    return path
+
+
 def allowed(method: str, persona: str, path: str) -> bool:
-    """`path` is the Core path below /v1/, still percent-encoded. Decoded, it has no dot segment, no empty segment,
-    no backslash and no control character."""
-    decoded = urllib.parse.unquote(path)
-    if any(ord(c) < 32 or c in "\\" for c in decoded) or any(s in ("", ".", "..") for s in decoded.split("/")):
-        return False
+    """`path` is canonical (see `canonical_path`)."""
     if method == "POST" and path == "notes" and persona != "asistan":
         return False
-    return any(m == method and rx.match(decoded) for m, rx in ALLOWED)
+    return any(m == method and rx.match(path) for m, rx in ALLOWED)
 
 
 # --- small helpers ---------------------------------------------------------------------------------------------
@@ -128,7 +143,9 @@ class Limiter:
             return True
 
 
-ASK_LIMIT = Limiter(ASK_PER_MINUTE, 60)
+MODEL_LIMIT = Limiter(ASK_PER_MINUTE, 60)  # one budget for every route that calls a model
+MODEL_SLOTS = threading.BoundedSemaphore(MODEL_CONCURRENCY)
+MODEL_ROUTES = {("GET", "search"), ("POST", "ask")}
 NOTE_LIMIT = Limiter(NOTES_PER_HOUR, 3600)
 
 _seed_cache: dict[str, tuple[float, str | None]] = {}
@@ -692,12 +709,12 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(404, "unknown persona")
             return
         method = "GET" if self.command == "HEAD" else self.command
-        if not tail.startswith("v1/") or len(query) > MAX_QUERY or not allowed(method, persona, tail[3:]):
+        path = canonical_path(tail[3:]) if tail.startswith("v1/") else None
+        if path is None or len(query) > MAX_QUERY or not allowed(method, persona, path):
             if method == "POST":
                 self.close_connection = True  # the body stays unread
             self.fail(403, "this route is not part of the showcase")
             return
-        path = tail[3:]
         body = None
         if method == "POST":
             raw = self.read_body()
@@ -706,12 +723,34 @@ class Handler(BaseHTTPRequestHandler):
             body = self.checked_body(persona, path, raw)
             if body is None:
                 return
+        slot = (method, path) in MODEL_ROUTES
+        if slot and not self.take_model_slot():
+            return
+        try:
+            self.forward(method, persona, path, query, body)
+        finally:
+            if slot:
+                MODEL_SLOTS.release()
+
+    def take_model_slot(self) -> bool:
+        """Routes that call a model share one budget per minute and a small number of calls at once."""
+        if not MODEL_SLOTS.acquire(blocking=False):
+            self.fail(429, "Şu an çok fazla model çağrısı sürüyor; birkaç saniye sonra yeniden dene.")
+            return False
+        if not MODEL_LIMIT.take():
+            MODEL_SLOTS.release()
+            self.fail(429, "Şu an çok fazla soru soruldu; bir dakika bekleyip yeniden dene.")
+            return False
+        return True
+
+    def forward(self, method: str, persona: str, path: str, query: str, body: bytes | None) -> None:
         token = token_of(persona)
         if token is None:
             self.fail(503, "Demo verisi hazırlanıyor; birkaç dakika sonra yeniden dene.")
             return
+        target = "/v1/" + urllib.parse.quote(path, safe="/") + (f"?{query}" if query else "")
         try:
-            status, head, data = core_call(method, f"/v1/{path}" + (f"?{query}" if query else ""), token, body)
+            status, head, data = core_call(method, target, token, body)
         except CoreError as exc:
             log.warning("core call failed: %s %s: %s", method, path, exc)
             self.fail(502, "the library core did not answer")
@@ -748,14 +787,14 @@ class Handler(BaseHTTPRequestHandler):
                                          and all(isinstance(b, str) and re.fullmatch(SLUG, b) for b in book)):
                 self.fail(400, "book must be a list of book slugs")
                 return None
-            if not ASK_LIMIT.take():
-                self.fail(429, "Şu an çok fazla soru soruldu; bir dakika bekleyip yeniden dene.")
-                return None
             clean = {"question": question.strip(), "background": True}  # a background job: no call waits for a model
             if book:
                 clean["book"] = book
             return json.dumps(clean).encode()
-        # POST notes (persona asistan only, checked by `allowed`)
+        # POST notes: for the assistant only, and `allowed` has said so already; this is the second lock
+        if persona != "asistan":
+            self.fail(403, "this route is not part of the showcase")
+            return None
         kind, text, origin = obj.get("kind"), obj.get("text"), obj.get("origin")
         if kind not in NOTE_KINDS or not isinstance(text, str) or not 1 <= len(text.strip()) <= 2000:
             self.fail(400, "kind and a text of 1 to 2000 characters are required")
