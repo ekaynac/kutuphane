@@ -1,0 +1,32 @@
+# Test override of demo/compose.yml (deploy/demo_ci). Use it as the SECOND -f file, with the project directory of the
+# first (demo/): relative paths here are relative to demo/.
+#   docker compose -p demo-ci -f demo/compose.yml -f deploy/demo_ci/compose.override.yml up -d --build
+# It adds a model bridge stub, publishes `web` on 127.0.0.1:18080 only, and gives the runner's settings:
+# LLMDAP_URL, the key, DEMO_TABAN, a read-only root file system and a tmpfs at /tmp.
+services:
+  stub:
+    image: python:3.12-slim
+    command: ["python", "-u", "/srv/bridge_stub.py"]
+    read_only: true
+    environment:
+      STUB_KEY: ci-test-key
+    volumes:
+      - ../deploy/demo_ci/bridge_stub.py:/srv/bridge_stub.py:ro
+      - ../deploy/model_stub.py:/srv/model_stub.py:ro
+    mem_limit: 64m
+  db:
+    tmpfs: [/tmp]
+  core:
+    tmpfs: [/tmp]
+    environment:
+      LLMDAP_URL: http://stub:8787
+      KUTUPHANE_LLMDAP_KEY: ci-test-key
+    depends_on:
+      stub:
+        condition: service_started
+  web:
+    tmpfs: [/tmp]
+    ports: ["127.0.0.1:18080:8080"]
+    environment:
+      DEMO_TABAN: /poc/kutuphane/
+      LLMDAP_URL: http://stub:8787

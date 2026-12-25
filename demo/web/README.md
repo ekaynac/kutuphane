@@ -1,0 +1,100 @@
+# Showcase web service
+
+This service is the public part of the Kütüphane demo. It shows ten screens, and it is the only service that visitors reach.
+It does not change the product: it only calls Core (v1.2.0) over HTTP and reads three views from the database.
+
+## What it does
+
+1. It serves a static single-page app (plain HTML, CSS and ES modules; no build step, no CDN).
+2. It proxies a short list of Core routes. Each of four demo users has its own token. The token stays on the server.
+3. It reads the database with a read-only role, for the model-call log, the erasure records and the package story.
+4. It answers the health check.
+
+Everything is under the path in `DEMO_TABAN` (for example `/poc/kutuphane/`). The gateway does not remove the prefix.
+
+## Routes
+
+`{T}` is `DEMO_TABAN` with a slash at the start and at the end.
+
+| Route | What it gives |
+|---|---|
+| `GET {T}` | The app. `{T}static/` has the files (fonts, CSS, JS, `sorular.json`). |
+| `GET {T}saglik` | `200` only when Core `/healthz` is `200` and `hazir.json` exists on the file server of Core. Else `503`. |
+| `GET/POST {T}api/k/{persona}/v1/<path>` | Proxy to Core `/v1/<path>` with the bearer token of the persona. See the allow-list below. |
+| `GET {T}api/kayit/model-calls?limit=N` | Rows of `model_call` (`N` from 1 to 200). |
+| `GET {T}api/kayit/silmeler` | Erasure records, their items, a check of the chain (link, hash, id, signature), and the files that an erasure removed. |
+| `GET {T}api/hikaye/paket[?id=N]` | The story of the sample package: import row, trusted key, use policy, publication, Core status. |
+| `GET {T}api/mcp/araclar` | `tools/list` of Core `/mcp`, read with the `asistan` token. |
+| `GET {T}api/durum` | `hazir.json`, Core health, server time. |
+
+Personas: `ayse`, `misafir`, `asistan`, `kurator`. Any other name gives `404`.
+
+### Allow-list of the proxy
+
+Anything not listed gets `403`. The path is decoded once, and that one value is used for every decision and is the path sent to Core. A path with an encoded slash, a second layer of encoding (`%25…`), a control character, a backslash, or a `.`, `..` or empty segment gets `403`.
+
+| Method | Core path | Note |
+|---|---|---|
+| GET | `books`, `books/{book}/files`, `files/{book}/{content_id}/{path}` | A file is sent as `text/plain` with `Content-Security-Policy: sandbox`. |
+| GET | `search`, `citation`, `answers/{id}`, `jobs/{id}`, `jobs/{id}/result`, `feed`, `notes`, `notes/{book}/{nt_…}/neighbours`, `whoami` | |
+| POST | `ask` | The body is rebuilt from `question` and `book`. The server sets `background: true`, so no call waits for a model. |
+| POST | `jobs/{id}/cancel` | No body. |
+| POST | `notes` | Only for persona `asistan`. The body is rebuilt from `kind`, `text` and `origin`. The server sets `book` to the journal. |
+
+Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core call timeout 30 s. The routes that call a model (`search` and `ask`) share
+`ASK_PER_MINUTE` calls per minute and at most `MODEL_CONCURRENCY` calls at the same time. Visitors also share `NOTES_PER_HOUR`
+notes per hour (the gateway hides client addresses). Other routes have no limit.
+
+## Seed files
+
+The service has no volume and writes no file. It reads the seed files over HTTP from the file server of Core
+(`CEKIRDEK_DOSYA_URL`, default `http://core:8081/`). The timeout is 2 s. A file is kept for 10 s, and the cache is dropped
+when Core answers `401` or `503` or the database refuses the DSN, so the nightly reseed is picked up. A `404` or a
+connection error means "not seeded": `saglik` and the API routes answer `503`. No seed file goes to the browser.
+
+| File | Use |
+|---|---|
+| `ayse.jwt`, `misafir.jwt`, `asistan.jwt`, `kurator.jwt` | Bearer tokens. |
+| `vitrin_okur.dsn` | libpq DSN of the read-only role. |
+| `hazir.json` | Written last. `{"seed_at", "next_reset", "core_version", "import_id", "books"}`. |
+| `kurulum_anahtari.pub.pem` | Optional. The public key of the installation. With it, the signatures of the erasure records are checked. Without it, the screen says "not checked". |
+
+The root file system can be read-only: the image sets `PYTHONDONTWRITEBYTECODE=1` and the server writes nothing.
+
+The role needs `SELECT` on `model_call`, `erasure`, `erasure_item`, `content_version`, `book`, `package_import` (without the
+`package` column), `publication`, `trusted_key` and `use_policy`. `policy_version` is optional. A missing optional table
+does not stop the package story.
+
+## Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DEMO_TABAN` | `/` | Path prefix. |
+| `PORT` | `8080` | Listen port. |
+| `CORE_URL` | `http://core:8080` | Core base URL. |
+| `CEKIRDEK_DOSYA_URL` | `http://core:8081/` | Base URL of the seed files. |
+| `DOSYA_ONBELLEK_SN` | `10` | Seconds that a seed file is kept. |
+| `PAKET_KITAP` | `tedarikci-paketi` | Book of the sample package. |
+| `DEFTER` | `ajan-defteri` | Journal for the notes of the agent. |
+| `ASK_PER_MINUTE`, `NOTES_PER_HOUR` | `20`, `30` | Shared limits (`ASK_PER_MINUTE` counts `search` and `ask` together). |
+| `MODEL_CONCURRENCY` | `4` | Model calls (`search`, `ask`) at the same time. |
+
+## Change the text
+
+- The sample questions are in `static/sorular.json`. Keep them in line with the sample books.
+- The text of each screen is in `static/js/screens/`. The Turkish names of Core values are in `static/js/labels.js`.
+
+## Local check
+
+```sh
+python3 -m py_compile server.py
+docker build -t kutuphane-vitrin-web .
+```
+
+To try it, run the image on the network of the demo stack and publish the port on `127.0.0.1` with a throwaway override file. Do not commit that file.
+
+## Fields to treat with care
+
+Core v1.2.0 has no `purpose` or `route class` column in `model_call`. The screen shows what the table has: time, route,
+model, caller, user acted for, source books, outcome. The feed route came in v1.2.0: with an older Core the screen
+shows a "not in this Core version" state when Core answers `404`.
