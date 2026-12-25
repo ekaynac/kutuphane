@@ -8,6 +8,10 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+## v1.2.0 (2026-12-25)
+
+A minor release for v1.1.1: images `ghcr.io/ekaynac/kutuphane:v1.2.0` and `ghcr.io/ekaynac/kutuphane-models:v1.2.0`. It adds the feed of book publications (`GET /v1/feed`) and keeps `mcp` below 2.4. It has no migration, no new setting, no change to the compose files or to `deploy/nginx.conf`, and no breaking change: no existing tool, route, result key or error text changes. Only the publication time of new publications changes, as the entry below says. Upgrade as [install.md](install.md#upgrade) shows. A rollback to v1.1.1 needs no step other than the tag.
+
 ### Fixed: a new install keeps the MCP contract (#299)
 
 - `mcp` is now below 2.4. `mcp` 2.4 changes the MCP contract: `GET /mcp` answers 405 instead of opening the event
