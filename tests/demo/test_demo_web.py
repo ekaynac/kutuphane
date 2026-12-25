@@ -41,7 +41,8 @@ class Stack:
         settings = {"CORE_URL": self.core.url.rstrip("/"), "CEKIRDEK_DOSYA_URL": self.seed.url, "PORT": str(self.port),
                     "DEMO_TABAN": "poc/kutuphane", "DOSYA_ONBELLEK_SN": str(TTL),
                     "ASK_PER_MINUTE": "1000", "NOTES_PER_HOUR": "1000",
-                    "JOB_CHECK_SECONDS": "3600", **env}  # the job check thread runs only in tests that set it
+                    # the asks of the shared tests stay "running": only the tests of the slots set these two
+                    "MODEL_CONCURRENCY": "100", "JOB_CHECK_SECONDS": "3600", **env}
         self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=settings, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 10
         while True:
@@ -288,7 +289,7 @@ def test_core_gets_the_canonical_path(web):
 def test_ask_body_is_rebuilt_as_a_background_job(web):
     status, _, body = web.post("api/k/ayse/v1/ask", {"question": " Merhaba? ", "background": False, "k": 99,
                                                      "book": ["sirket-el-kitabi"], "idempotency_key": "x" * 10})
-    assert status == 202 and json.loads(body)["job_id"] == "jb_1"
+    assert status == 202 and json.loads(body)["job_id"].startswith("jb_")
     sent = json.loads(web.core.log[-1]["body"])
     key = sent.pop("idempotency_key")  # our own key, never the visitor's
     assert key.startswith("demo-") and key != "x" * 10
@@ -467,6 +468,18 @@ def test_a_lost_ask_reply_keeps_the_slot_and_the_job_is_found_and_cancelled(fres
     assert web.get("api/k/misafir/v1/search?q=c")[0] == 200
 
 
+def test_a_lost_ask_keeps_its_slot_until_core_proves_that_there_is_no_job(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    web.core.ask_drops = 1
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 502
+    web.core.ask_status = 401  # the retry is refused for its token: no proof about the job
+    time.sleep(0.4)
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
+    web.core.ask_status = 429  # the open-job limit: Core looked the key up first and found no job
+    time.sleep(0.3)
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+
+
 def test_a_job_keeps_its_slot_when_the_visitor_hangs_up(fresh):
     web = fresh(MODEL_CONCURRENCY="1")
     web.core.ask_delay = 0.3
@@ -482,10 +495,10 @@ def test_a_job_keeps_its_slot_when_the_visitor_hangs_up(fresh):
     assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
 
 
-def test_a_retry_of_the_same_job_does_not_keep_a_second_slot(fresh):
+def test_two_asks_keep_two_slots(fresh):
     web = fresh(MODEL_CONCURRENCY="2")
-    assert [web.post("api/k/ayse/v1/ask", {"question": "q"})[0] for _ in range(2)] == [202, 202]  # one job: jb_1
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 200
+    assert [web.post("api/k/ayse/v1/ask", {"question": "q"})[0] for _ in range(2)] == [202, 202]  # jb_1 and jb_2
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
 
 
 # --- what Core sends back ------------------------------------------------------------------------------------

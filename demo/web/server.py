@@ -199,7 +199,9 @@ class HeldJobs:
 
     def find_lost(self, key: str, persona: str, body: bytes) -> None:
         """Send a lost ask again. Core gives the job of the first ask, or makes the job now; it is cancelled in the
-        next step. A refusal frees the slot (Core made no job); no answer or a 5xx keeps it for the next round."""
+        next step. Only two answers prove that Core has no job for the key, and free the slot: 400 (the same body was
+        refused the first time too) and 429 (Core looks the key up before it counts the open jobs). Any other answer
+        keeps the slot for the next round; a 401 also drops the cached tokens, so the next round reads them again."""
         token = token_of(persona)
         if token is None:
             return
@@ -207,24 +209,22 @@ class HeldJobs:
             status, _h, data = core_call("POST", "/v1/ask", token, body, timeout=3)
         except CoreError:
             return
-        if status >= 500:
-            return
         job_id = json_field(data, "job_id") if status in (200, 202) else None
+        if not isinstance(job_id, str) and status not in (400, 429):
+            if status == 401:
+                drop_seed_cache()
+            return
         with self.lock:
             del self.lost[key]
-            keep = isinstance(job_id, str) and job_id not in self.jobs
-            if keep:
+            if isinstance(job_id, str):
                 self.jobs[job_id] = (persona, 0.0)  # cancel it now: the visitor got an error, not the job
-        if not keep:
+        if not isinstance(job_id, str):
             MODEL_SLOTS.release()
 
-    def hold(self, job_id: str, persona: str) -> bool:
-        """Keep the caller's slot for the job. False when the job has a slot already: a retry gives the same job."""
+    def hold(self, job_id: str, persona: str) -> None:
+        """Keep the caller's slot for the job. Each ask has its own idempotency key, so Core makes a new job for it."""
         with self.lock:
-            if job_id in self.jobs:
-                return False
             self.jobs[job_id] = (persona, time.monotonic() + JOB_CANCEL_SECONDS)
-            return True
 
     def end(self, job_id: str, persona: str) -> None:
         """Free the slot of the job. Only its own persona can: Core answers 404 to everyone else."""
@@ -880,7 +880,10 @@ class Handler(BaseHTTPRequestHandler):
         the slot of that job."""
         if (method, path) == ("POST", "ask"):
             job_id = json_field(data, "job_id") if status == 202 else None
-            return isinstance(job_id, str) and HELD_JOBS.hold(job_id, persona)
+            if not isinstance(job_id, str):
+                return False
+            HELD_JOBS.hold(job_id, persona)
+            return True
         parts = path.split("/")
         if parts[0] == "jobs" and len(parts) >= 2:
             if status == 404 or (status == 200 and (parts[-1] == "result" or json_field(data, "status") in JOB_ENDED)):

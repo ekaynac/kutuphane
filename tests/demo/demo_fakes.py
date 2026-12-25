@@ -43,7 +43,8 @@ class FakeCore:
         self.ask_delay = 0.0  # seconds that POST /v1/ask takes
         self.cancel_errors = 0  # the next cancels that fail with a 503
         self.ask_drops = 0  # the next asks whose reply is lost: the job is made, and the connection closes
-        self.ask_keys: set[str] = set()  # idempotency keys of the jobs made
+        self.ask_jobs: dict[str, str] = {}  # idempotency key -> job id: a retry with the key gives the same job
+        self.ask_status = 0  # when set, the next asks get this status and no job
         self.job_owner: dict[str, str] = {}  # job id -> token of the asker; Core answers 404 to everyone else
         core = self
 
@@ -114,17 +115,20 @@ class FakeCore:
                 if token not in core.valid:
                     return self.reply(401, {"error": "unauthenticated"})
                 core.log.append({"path": self.path, "body": raw.decode(), "token": token})
-                if self.path == "/v1/ask":  # always the same job, as for a retry with the same key
+                if self.path == "/v1/ask":  # jb_1, jb_2, ... one job per idempotency key
                     time.sleep(core.ask_delay)
-                    core.job_owner["jb_1"] = token
+                    if core.ask_status:
+                        return self.reply(core.ask_status, {"error": "refused"})
                     key = json.loads(raw or b"{}").get("idempotency_key")
-                    again = key in core.ask_keys
-                    core.ask_keys.add(key)
+                    again = key in core.ask_jobs
+                    job_id = core.ask_jobs[key] if again else f"jb_{len(core.job_owner) + 1}"
+                    core.ask_jobs[key] = job_id
+                    core.job_owner[job_id] = token
                     if core.ask_drops:
                         core.ask_drops -= 1
                         self.close_connection = True
                         return None
-                    return self.reply(200 if again else 202, {"job_id": "jb_1", "status": "queued"})
+                    return self.reply(200 if again else 202, {"job_id": job_id, "status": "queued"})
                 if self.path == "/v1/notes":
                     return self.reply(201, {"ref": "ajan-defteri@nt_x", "status": "created", "origin": "model"})
                 if self.path.startswith("/v1/jobs/"):  # cancel: a running job only stops when its worker sees it
