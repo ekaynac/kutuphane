@@ -8,6 +8,12 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+### Fixed: a new install keeps the MCP contract (#299)
+
+- `mcp` is now below 2.4. `mcp` 2.4 changes the MCP contract: `GET /mcp` answers 405 instead of opening the event
+  stream. A new install or a new image could get `mcp` 2.4, because the earlier limit was `<3`. The released images
+  have `mcp` 2.3.0, so their behaviour does not change.
+
 ### New: a feed of book publications (#293)
 
 - `GET /v1/feed` is an Atom feed of the publications of the books that the token may read, oldest first, with no
