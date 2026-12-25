@@ -48,6 +48,8 @@ MAX_QUERY = 4096
 CORE_TIMEOUT = 30               # seconds; long answers use a background job, so no call waits for a model
 ASK_PER_MINUTE = int(os.environ.get("ASK_PER_MINUTE", "20"))  # model calls per minute: search and ask together
 MODEL_CONCURRENCY = int(os.environ.get("MODEL_CONCURRENCY", "4"))  # model calls at the same time
+JOB_HOLD_SECONDS = float(os.environ.get("JOB_HOLD_SECONDS", "300"))  # longest time one ask job keeps its model slot
+JOB_ENDED = {"succeeded", "failed", "cancelled"}
 NOTES_PER_HOUR = int(os.environ.get("NOTES_PER_HOUR", "30"))
 
 NOTE_KINDS = ("finding", "decision_proposal", "dead_end", "convention", "lesson", "test_result")
@@ -146,6 +148,64 @@ class Limiter:
 MODEL_LIMIT = Limiter(ASK_PER_MINUTE, 60)  # one budget for every route that calls a model
 MODEL_SLOTS = threading.BoundedSemaphore(MODEL_CONCURRENCY)
 MODEL_ROUTES = {("GET", "search"), ("POST", "ask")}
+
+
+def json_field(data: bytes, key: str):
+    """One field of a JSON object reply of Core; None when the reply is not a JSON object."""
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return None
+    return obj.get(key) if isinstance(obj, dict) else None
+
+
+class HeldJobs:
+    """Background ask jobs. The model works after Core answered 202, so each job keeps its model slot until Core says
+    that the job ended or is gone, or until JOB_HOLD_SECONDS pass (a visitor who closes the tab never polls)."""
+
+    def __init__(self):
+        self.jobs: dict[str, tuple[str, float]] = {}  # job id -> (persona, time to let go)
+        self.lock = threading.Lock()
+
+    def hold(self, job_id: str, persona: str) -> bool:
+        """Keep the caller's slot for the job. False when the job has a slot already: a retry gives the same job."""
+        with self.lock:
+            if job_id in self.jobs:
+                return False
+            self.jobs[job_id] = (persona, time.monotonic() + JOB_HOLD_SECONDS)
+            return True
+
+    def end(self, job_id: str, persona: str) -> None:
+        """Free the slot of the job. Only its own persona can: Core answers 404 to everyone else."""
+        with self.lock:
+            held = self.jobs.get(job_id)
+            if held is None or held[0] != persona:
+                return
+            del self.jobs[job_id]
+        MODEL_SLOTS.release()
+
+    def reap(self) -> None:
+        """Ask Core about every held job and free the slots of the jobs that ended, are gone, or were held too long."""
+        now = time.monotonic()
+        with self.lock:
+            held = list(self.jobs.items())
+        for job_id, (persona, until) in held:
+            if now >= until or job_ended(job_id, persona):
+                self.end(job_id, persona)
+
+
+def job_ended(job_id: str, persona: str) -> bool:
+    token = token_of(persona)
+    if token is None:
+        return True  # the nightly reseed removed the jobs with the tokens
+    try:
+        status, _h, data = core_call("GET", "/v1/jobs/" + urllib.parse.quote(job_id, safe=""), token, timeout=3)
+    except CoreError:
+        return False
+    return status == 404 or (status == 200 and json_field(data, "status") in JOB_ENDED)
+
+
+HELD_JOBS = HeldJobs()
 NOTE_LIMIT = Limiter(NOTES_PER_HOUR, 3600)
 
 _seed_cache: dict[str, tuple[float, str | None]] = {}
@@ -726,45 +786,65 @@ class Handler(BaseHTTPRequestHandler):
         slot = (method, path) in MODEL_ROUTES
         if slot and not self.take_model_slot():
             return
+        held = False
         try:
-            self.forward(method, persona, path, query, body)
+            reply = self.forward(method, persona, path, query, body)
+            if reply is not None:
+                held = self.track_job(method, persona, path, *reply)
         finally:
-            if slot:
+            if slot and not held:
                 MODEL_SLOTS.release()
 
+    def track_job(self, method: str, persona: str, path: str, status: int, data: bytes) -> bool:
+        """True when an accepted ask job keeps the slot of this request. A reply that shows that a job ended frees
+        the slot of that job."""
+        if (method, path) == ("POST", "ask"):
+            job_id = json_field(data, "job_id") if status == 202 else None
+            return isinstance(job_id, str) and HELD_JOBS.hold(job_id, persona)
+        parts = path.split("/")
+        if parts[0] == "jobs" and len(parts) >= 2:
+            if status == 404 or (status == 200 and (parts[-1] == "result" or json_field(data, "status") in JOB_ENDED)):
+                HELD_JOBS.end(parts[1], persona)
+        return False
+
     def take_model_slot(self) -> bool:
-        """Routes that call a model share one budget per minute and a small number of calls at once."""
+        """Routes that call a model share one budget per minute and a small number of calls at once. A running ask
+        job counts as a call; when all slots are taken, the held jobs are checked once before the answer is 429."""
         if not MODEL_SLOTS.acquire(blocking=False):
-            self.fail(429, "Şu an çok fazla model çağrısı sürüyor; birkaç saniye sonra yeniden dene.")
-            return False
+            HELD_JOBS.reap()
+            if not MODEL_SLOTS.acquire(blocking=False):
+                self.fail(429, "Şu an çok fazla model çağrısı sürüyor; birkaç saniye sonra yeniden dene.")
+                return False
         if not MODEL_LIMIT.take():
             MODEL_SLOTS.release()
             self.fail(429, "Şu an çok fazla soru soruldu; bir dakika bekleyip yeniden dene.")
             return False
         return True
 
-    def forward(self, method: str, persona: str, path: str, query: str, body: bytes | None) -> None:
+    def forward(self, method: str, persona: str, path: str, query: str, body: bytes | None) -> tuple[int, bytes] | None:
+        """Send the request to Core and its reply to the visitor. The reply of Core, or None when Core gave none."""
         token = token_of(persona)
         if token is None:
             self.fail(503, "Demo verisi hazırlanıyor; birkaç dakika sonra yeniden dene.")
-            return
+            return None
         target = "/v1/" + urllib.parse.quote(path, safe="/") + (f"?{query}" if query else "")
         try:
             status, head, data = core_call(method, target, token, body)
         except CoreError as exc:
             log.warning("core call failed: %s %s: %s", method, path, exc)
             self.fail(502, "the library core did not answer")
-            return
+            return None
         if status in (401, 503):
             drop_seed_cache()
         if status == 401:  # our own token is stale; the visitor did nothing wrong
             self.fail(503, "Demo verisi şu an yenileniyor; birkaç dakika sonra yeniden dene.")
-            return
+            return None
         extra = {k: v for k, v in head.items() if k in PASS_HEADERS and k != "content-type"}
         ctype = head.get("content-type", "application/octet-stream")
         if path.startswith("files/") and status == 200:  # a file body is shown as text, never run or rendered
             ctype, extra["Content-Security-Policy"] = "text/plain; charset=utf-8", "sandbox"
         self.send_bytes(status, data, ctype, extra)
+        return status, data
 
     def checked_body(self, persona: str, path: str, raw: bytes) -> bytes | None:
         """The body of a POST, rebuilt from fields that we accept. Anything else is refused."""

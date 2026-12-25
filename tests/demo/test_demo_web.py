@@ -386,6 +386,39 @@ def test_only_a_few_model_calls_run_at_once(fresh):
     assert web.get("api/k/ayse/v1/search?q=after")[0] == 200  # the slot is free again
 
 
+def test_a_running_ask_job_keeps_its_slot_until_it_ends(fresh):
+    web = fresh(MODEL_CONCURRENCY="1")
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # the model still works on the job after the 202
+    web.core.job_state = "succeeded"
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200  # the check before a 429 saw the end of the job
+
+
+def test_a_poll_by_the_asker_frees_the_slot_and_a_poll_by_another_does_not(fresh):
+    web = fresh(MODEL_CONCURRENCY="1")
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+    assert web.get("api/k/misafir/v1/jobs/jb_1")[0] == 404  # Core hides the job from another persona
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
+    web.core.job_state = "failed"
+    assert web.get("api/k/ayse/v1/jobs/jb_1")[0] == 200
+    web.core.job_state = "running"  # only the poll above can have freed the slot
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+
+
+def test_an_ask_job_keeps_its_slot_for_a_limited_time(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", JOB_HOLD_SECONDS="0.3")
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
+    time.sleep(0.4)  # nobody polls, and Core still says "running"
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+
+
+def test_a_retry_of_the_same_job_does_not_keep_a_second_slot(fresh):
+    web = fresh(MODEL_CONCURRENCY="2")
+    assert [web.post("api/k/ayse/v1/ask", {"question": "q"})[0] for _ in range(2)] == [202, 202]  # one job: jb_1
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 200
+
+
 # --- what Core sends back ------------------------------------------------------------------------------------
 
 def test_a_file_is_shown_as_text_and_sandboxed(web):

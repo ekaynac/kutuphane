@@ -39,6 +39,8 @@ class FakeCore:
         self.healthy = True
         self.feed = True
         self.search_delay = 0.0  # seconds that GET /v1/search takes, to hold a slot of the web server
+        self.job_state = "running"  # the status of every ask job
+        self.job_owner: dict[str, str] = {}  # job id -> token of the asker; Core answers 404 to everyone else
         core = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -86,6 +88,14 @@ class FakeCore:
                     return self.reply(200, "<script>alert(1)</script>hello", "text/html")
                 if self.path.startswith("/v1/files/"):
                     return self.reply(404, {"error": "not found: erased (er_1)"})
+                if self.path.startswith("/v1/jobs/"):
+                    job_id, _, rest = self.path[len("/v1/jobs/"):].partition("/")
+                    if core.job_owner.get(job_id) != token:
+                        return self.reply(404, {"error": "not found: job"})
+                    if rest == "result":
+                        ok = core.job_state == "succeeded"
+                        return self.reply(200 if ok else 409, {"answer": "a"} if ok else {"error": core.job_state})
+                    return self.reply(200, {"status": core.job_state})
                 return self.reply(404, {"error": "not found"})
 
             def do_POST(self):
@@ -100,7 +110,8 @@ class FakeCore:
                 if token not in core.valid:
                     return self.reply(401, {"error": "unauthenticated"})
                 core.log.append({"path": self.path, "body": raw.decode(), "token": token})
-                if self.path == "/v1/ask":
+                if self.path == "/v1/ask":  # always the same job, as for a retry with the same key
+                    core.job_owner["jb_1"] = token
                     return self.reply(202, {"job_id": "jb_1", "status": "queued"})
                 if self.path == "/v1/notes":
                     return self.reply(201, {"ref": "ajan-defteri@nt_x", "status": "created", "origin": "model"})
