@@ -40,7 +40,8 @@ class Stack:
         self.port = free_port()
         settings = {"CORE_URL": self.core.url.rstrip("/"), "CEKIRDEK_DOSYA_URL": self.seed.url, "PORT": str(self.port),
                     "DEMO_TABAN": "poc/kutuphane", "DOSYA_ONBELLEK_SN": str(TTL),
-                    "ASK_PER_MINUTE": "1000", "NOTES_PER_HOUR": "1000", **env}
+                    "ASK_PER_MINUTE": "1000", "NOTES_PER_HOUR": "1000",
+                    "JOB_CHECK_SECONDS": "3600", **env}  # the job check thread runs only in tests that set it
         self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=settings, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 10
         while True:
@@ -388,11 +389,19 @@ def test_only_a_few_model_calls_run_at_once(fresh):
 
 
 def test_a_running_ask_job_keeps_its_slot_until_it_ends(fresh):
-    web = fresh(MODEL_CONCURRENCY="1")
+    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
     assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # the model still works on the job after the 202
     web.core.job_state = "succeeded"
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200  # the check before a 429 saw the end of the job
+    time.sleep(0.3)  # the check thread sees the end of the job
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+
+
+def test_a_refused_model_call_does_not_call_core(fresh):
+    web = fresh(MODEL_CONCURRENCY="1")
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+    assert [web.get(f"api/k/misafir/v1/search?q={i}")[0] for i in range(5)] == [429] * 5
+    assert web.core.calls == []  # no job check and no search: the check thread is the only one that asks Core
 
 
 def test_a_poll_by_the_asker_frees_the_slot_and_a_poll_by_another_does_not(fresh):
@@ -407,28 +416,26 @@ def test_a_poll_by_the_asker_frees_the_slot_and_a_poll_by_another_does_not(fresh
 
 
 def test_a_job_that_runs_too_long_is_cancelled_and_keeps_its_slot_until_it_stops(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_CANCEL_SECONDS="0.3")
+    web = fresh(MODEL_CONCURRENCY="1", JOB_CANCEL_SECONDS="0.3", JOB_CHECK_SECONDS="0.1")
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
-    time.sleep(0.4)  # nobody polls
+    time.sleep(0.6)  # no traffic at all: the check thread cancels the job
+    assert [e["path"] for e in web.core.log] == ["/v1/ask", "/v1/jobs/jb_1/cancel"]  # one cancel is enough
     assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core still runs the job after the cancel
-    assert [e["path"] for e in web.core.log] == ["/v1/ask", "/v1/jobs/jb_1/cancel"]
     web.core.job_state = "cancelled"
+    time.sleep(0.3)
     assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
-    assert len(web.core.log) == 2  # one cancel is enough
 
 
 def test_a_cancel_that_fails_is_sent_again(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_CANCEL_SECONDS="0.3")
+    web = fresh(MODEL_CONCURRENCY="1", JOB_CANCEL_SECONDS="0.3", JOB_CHECK_SECONDS="0.1")
     web.core.cancel_errors = 1
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
-    time.sleep(0.4)
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # the cancel got a 503
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 429  # sent again; Core still runs the job
-    assert [e["path"] for e in web.core.log] == ["/v1/ask"] + ["/v1/jobs/jb_1/cancel"] * 2
-    assert web.get("api/k/misafir/v1/search?q=c")[0] == 429  # answered once: no third cancel
-    assert len(web.core.log) == 3
+    time.sleep(0.8)  # the first cancel gets a 503, the next round sends it again, and Core answers
+    assert [e["path"] for e in web.core.log] == ["/v1/ask"] + ["/v1/jobs/jb_1/cancel"] * 2  # no third cancel
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core still runs the job
     web.core.job_state = "cancelled"
-    assert web.get("api/k/misafir/v1/search?q=d")[0] == 200
+    time.sleep(0.3)
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
 
 
 def test_a_job_keeps_its_slot_when_the_visitor_hangs_up(fresh):

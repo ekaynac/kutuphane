@@ -43,8 +43,9 @@ Anything not listed gets `403`. The path is decoded once, and that one value is 
 
 Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core call timeout 30 s. The routes that call a model (`search` and `ask`) share
 `ASK_PER_MINUTE` calls per minute and at most `MODEL_CONCURRENCY` calls at the same time. An `ask` job keeps its call until
-Core says that the job ended or is gone (a poll of the asking persona, or a check when all calls are taken). A job that
-runs longer than `JOB_CANCEL_SECONDS` is cancelled and keeps its call until it stops. Visitors also share `NOTES_PER_HOUR`
+Core says that the job ended or is gone: a poll of the asking persona, or a check that one thread makes every
+`JOB_CHECK_SECONDS`. A job that runs longer than `JOB_CANCEL_SECONDS` is cancelled and keeps its call until it stops. When
+all calls are taken, the answer is `429` at once, with no call to Core. Visitors also share `NOTES_PER_HOUR`
 notes per hour (the gateway hides client addresses). Other routes have no limit.
 
 ## Seed files
@@ -81,6 +82,7 @@ does not stop the package story.
 | `ASK_PER_MINUTE`, `NOTES_PER_HOUR` | `20`, `30` | Shared limits (`ASK_PER_MINUTE` counts `search` and `ask` together). |
 | `MODEL_CONCURRENCY` | `4` | Model calls (`search`, `ask`) at the same time. |
 | `JOB_CANCEL_SECONDS` | `300` | An `ask` job that runs longer is cancelled. |
+| `JOB_CHECK_SECONDS` | `5` | How often the server asks Core about the `ask` jobs that hold a call. |
 
 ## Change the text
 

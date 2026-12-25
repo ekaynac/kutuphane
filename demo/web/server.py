@@ -49,6 +49,7 @@ CORE_TIMEOUT = 30               # seconds; long answers use a background job, so
 ASK_PER_MINUTE = int(os.environ.get("ASK_PER_MINUTE", "20"))  # model calls per minute: search and ask together
 MODEL_CONCURRENCY = int(os.environ.get("MODEL_CONCURRENCY", "4"))  # model calls at the same time
 JOB_CANCEL_SECONDS = float(os.environ.get("JOB_CANCEL_SECONDS", "300"))  # an ask job that runs longer is cancelled
+JOB_CHECK_SECONDS = float(os.environ.get("JOB_CHECK_SECONDS", "5"))  # how often one thread asks Core about held jobs
 JOB_ENDED = {"succeeded", "failed", "cancelled"}
 NOTES_PER_HOUR = int(os.environ.get("NOTES_PER_HOUR", "30"))
 
@@ -162,13 +163,26 @@ def json_field(data: bytes, key: str):
 class HeldJobs:
     """Background ask jobs. The model works after Core answered 202, so each job keeps its model slot until Core says
     that the job ended or is gone. A job that runs longer than JOB_CANCEL_SECONDS is cancelled, and keeps its slot until
-    it stops; Core fails a job whose worker stops, so no slot is held for ever."""
+    it stops; Core fails a job whose worker stops, so no slot is held for ever.
+
+    One thread asks Core about the held jobs every JOB_CHECK_SECONDS, whatever the traffic. A visitor request never
+    asks Core about a job that is not its own: when all slots are taken, the answer is 429 at once."""
 
     def __init__(self):
         self.jobs: dict[str, tuple[str, float]] = {}  # job id -> (persona, time to cancel)
         self.cancelled: set[str] = set()  # jobs whose cancel Core answered
-        self.cancelling: set[str] = set()  # cancels on the way, so that two checks do not send one twice
         self.lock = threading.Lock()
+
+    def start(self) -> None:
+        threading.Thread(target=self.run, name="job-check", daemon=True).start()
+
+    def run(self) -> None:
+        while True:
+            time.sleep(JOB_CHECK_SECONDS)
+            try:
+                self.reap()
+            except Exception:  # the next round tries again
+                log.exception("job check failed")
 
     def hold(self, job_id: str, persona: str) -> bool:
         """Keep the caller's slot for the job. False when the job has a slot already: a retry gives the same job."""
@@ -189,22 +203,19 @@ class HeldJobs:
         MODEL_SLOTS.release()
 
     def reap(self) -> None:
-        """Ask Core about every held job: free the slots of the jobs that ended or are gone, and cancel the jobs that
-        run too long (Core answers a cancel with the status of the job). A cancel that Core did not answer is sent
-        again at the next check."""
+        """One round of the check thread: ask Core about every held job, free the slots of the jobs that ended or are
+        gone, and cancel the jobs that run too long (Core answers a cancel with the status of the job). A cancel that
+        Core did not answer is sent again in the next round."""
         now = time.monotonic()
         with self.lock:
             held = list(self.jobs.items())
-            due = {job_id for job_id, (_p, cancel_at) in held if now >= cancel_at} - self.cancelled - self.cancelling
-            self.cancelling |= due
+            due = {job_id for job_id, (_p, cancel_at) in held if now >= cancel_at} - self.cancelled
         for job_id, (persona, _c) in held:
             cancel = job_id in due
             ended, answered = job_check(job_id, persona, cancel)
-            if cancel:
+            if cancel and answered:
                 with self.lock:
-                    self.cancelling.discard(job_id)
-                    if answered:
-                        self.cancelled.add(job_id)
+                    self.cancelled.add(job_id)
             if ended:
                 self.end(job_id, persona)
 
@@ -833,12 +844,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def take_model_slot(self) -> bool:
         """Routes that call a model share one budget per minute and a small number of calls at once. A running ask
-        job counts as a call; when all slots are taken, the held jobs are checked once before the answer is 429."""
+        job counts as a call (see HeldJobs)."""
         if not MODEL_SLOTS.acquire(blocking=False):
-            HELD_JOBS.reap()
-            if not MODEL_SLOTS.acquire(blocking=False):
-                self.fail(429, "Şu an çok fazla model çağrısı sürüyor; birkaç saniye sonra yeniden dene.")
-                return False
+            self.fail(429, "Şu an çok fazla model çağrısı sürüyor; birkaç saniye sonra yeniden dene.")
+            return False
         if not MODEL_LIMIT.take():
             MODEL_SLOTS.release()
             self.fail(429, "Şu an çok fazla soru soruldu; bir dakika bekleyip yeniden dene.")
@@ -927,6 +936,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     server = Server(("0.0.0.0", PORT), Handler)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+    HELD_JOBS.start()
     log.info("serving %s on port %d, core at %s", BASE, PORT, CORE.geturl())
     try:
         server.serve_forever()
