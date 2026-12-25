@@ -30,7 +30,7 @@ TOP_KEYS = {"name", "services", "networks"}
 SERVICE_KEYS = {"image", "build", "command", "entrypoint", "environment", "env_file", "working_dir", "user",
                 "healthcheck", "depends_on", "restart", "labels", "expose", "tmpfs", "read_only", "stop_grace_period",
                 "stop_signal", "init", "shm_size", "ulimits", "volumes", "networks", "hostname", "domainname", "tty",
-                "stdin_open", "pull_policy", "platform", "mem_limit", "mem_reservation", "memswap_limit", "cpus",
+                "stdin_open", "pull_policy", "mem_limit", "mem_reservation", "memswap_limit", "cpus",
                 "cpu_shares", "pids_limit", "cap_drop", "profiles", "scale", "deploy", "privileged", "links",
                 "attach", "extra_hosts", "annotations"}
 BUILD_KEYS = {"context", "dockerfile", "dockerfile_inline", "args", "target", "labels", "pull", "no_cache",

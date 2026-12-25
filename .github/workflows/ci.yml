@@ -67,7 +67,7 @@ jobs:
 
   # The PoC showcase package (demo/, #297). The Mega showcase runner pulls demo/ from main and installs it; this job
   # makes sure that it can. deploy/demo_contract_check.py is an unchanged copy of the runner's contract check
-  # (sozlesme.py, contract v4, 2026-12-25); replace the copy when the contract changes.
+  # (sozlesme.py, contract v4.1, 2026-12-25); replace the copy when the contract changes.
   demo:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
