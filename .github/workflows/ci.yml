@@ -70,15 +70,37 @@ jobs:
   # (sozlesme.py, contract v4, 2026-12-25); replace the copy when the contract changes.
   demo:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      # The end-to-end test (deploy/demo_ci): the stack of demo/compose.yml with a model bridge stub, web on
+      # 127.0.0.1:18080. Compose keeps the memory limits of demo/compose.yml (db 512m, core 768m, web 256m).
+      DEMO_STACK: -p demo-ci -f demo/compose.yml -f deploy/demo_ci/compose.override.yml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check the demo package against the showcase contract
         run: python3 deploy/demo_contract_check.py demo/
+      # The demo core image starts FROM the pinned release image. When that tag is not published, this step fails, as
+      # the showcase runner would.
       - name: Build the demo images (no push)
         run: docker compose -f demo/compose.yml build
+      - name: Start the demo stack
+        run: docker compose $DEMO_STACK up -d --build
+      - name: End-to-end test through the web service
+        run: python3 deploy/demo_ci/e2e.py check
+      - name: Nightly reset test (core leaves 90 seconds after its seed; web picks up the new tokens)
+        run: |
+          docker compose $DEMO_STACK -f deploy/demo_ci/compose.reset.yml up -d core
+          python3 deploy/demo_ci/e2e.py reset
+          docker compose $DEMO_STACK logs core > core.log
+          grep -q "nightly reset" core.log
+      - name: Logs of the demo stack
+        if: failure()
+        run: docker compose $DEMO_STACK logs --no-color --tail 300
+      - name: Stop the demo stack and delete its data
+        if: always()
+        run: docker compose $DEMO_STACK down -v --remove-orphans
 
   # Runs only for a version tag, and only after the tests job passed on that tag (both suites and the contract
   # snapshot). It is the one job with write permission. No `latest` tag. The images are linux/amd64 and linux/arm64

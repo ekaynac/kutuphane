@@ -1,0 +1,5 @@
+# Third -f file for the nightly reset test: core leaves 90 seconds after its seed, and Docker starts it again.
+services:
+  core:
+    environment:
+      DEMO_RESET_IN_SECONDS: "90"

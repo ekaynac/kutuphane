@@ -1,0 +1,380 @@
+"""demo/web/server.py against a fake Core and a fake seed-file server (see demo_fakes.py).
+
+No database and no model: the web server is started as a subprocess and talks to the fakes over HTTP. The routes that
+read the database are only checked where they refuse before a connection (no DSN yet, bad `limit`).
+"""
+import http.client
+import json
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from demo_fakes import FakeCore, SeedFiles, seeded_files
+
+SERVER = Path(__file__).resolve().parents[2] / "demo" / "web" / "server.py"
+PERSONAS = ("ayse", "misafir", "asistan", "kurator")
+TOKENS = {p: f"tok-{p}" for p in PERSONAS}
+BASE = "/poc/kutuphane/"
+TTL = 0.05  # seconds that the web server keeps a seed file in these tests
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Stack:
+    """A fake Core, a fake seed-file server and one web server process."""
+
+    def __init__(self, **env):
+        self.core, self.seed = FakeCore(), SeedFiles()
+        self.core.valid = set(TOKENS.values())
+        self.seed.seed(TOKENS)
+        self.port = free_port()
+        settings = {"CORE_URL": self.core.url.rstrip("/"), "CEKIRDEK_DOSYA_URL": self.seed.url, "PORT": str(self.port),
+                    "DEMO_TABAN": "poc/kutuphane", "DOSYA_ONBELLEK_SN": str(TTL),
+                    "ASK_PER_MINUTE": "1000", "NOTES_PER_HOUR": "1000", **env}
+        self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=settings, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                break
+            except OSError:
+                if time.monotonic() > deadline or self.proc.poll() is not None:
+                    self.close()
+                    raise RuntimeError("the web server did not start")
+                time.sleep(0.05)
+
+    def request(self, method, path, body=None, raw=None, base=BASE):
+        """(status, headers, body). The path is sent as it is: no client-side normalisation."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            data = raw if raw is not None else json.dumps(body).encode() if body is not None else None
+            conn.request(method, base + path, body=data, headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            conn.close()
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+    def post(self, path, body=None, **kw):
+        return self.request("POST", path, body, **kw)
+
+    def settle(self):
+        time.sleep(TTL * 2)  # let the cached seed files expire
+
+    def close(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self.core.stop()
+        self.seed.stop()
+
+
+@pytest.fixture(scope="module")
+def shared():
+    stack = Stack()
+    yield stack
+    stack.close()
+
+
+@pytest.fixture
+def web(shared):
+    """The shared stack in the state of a finished seed, whatever an earlier test did."""
+    shared.core.valid, shared.core.healthy, shared.core.feed = set(TOKENS.values()), True, True
+    shared.core.log.clear()
+    shared.core.calls.clear()
+    changed = shared.seed.offline or shared.seed.files != seeded_files(TOKENS)
+    shared.seed.offline = False
+    shared.seed.files.clear()
+    shared.seed.seed(TOKENS)
+    if changed:
+        shared.settle()  # the web server may still hold the files of the last test
+    return shared
+
+
+@pytest.fixture
+def fresh():
+    """A stack of its own, for tests that need other settings: `fresh(ASK_PER_MINUTE="2")`."""
+    stacks = []
+
+    def make(**env):
+        stacks.append(Stack(**env))
+        return stacks[-1]
+
+    yield make
+    for s in stacks:
+        s.close()
+
+
+# --- path prefix ---------------------------------------------------------------------------------------------
+
+def test_index_is_served_under_the_prefix_only(web):
+    status, headers, body = web.get("")
+    assert status == 200 and b'<base href="/poc/kutuphane/">' in body
+    assert "default-src 'none'" in headers["content-security-policy"]
+    for outside in ("/", "/other/", "/poc/"):
+        assert web.get("", base=outside)[0] == 404
+
+
+def test_prefix_without_a_slash_redirects(web):
+    status, headers, _ = web.get("", base="/poc/kutuphane")
+    assert (status, headers["location"]) == (308, BASE)
+
+
+@pytest.mark.parametrize("path", ["static/../server.py", "static/%2e%2e/server.py", "static/..%2fserver.py",
+                                  "static/js/nope.js"])
+def test_static_never_leaves_the_static_folder(web, path):
+    assert web.get(path)[0] == 404
+
+
+def test_static_files_are_served(web):
+    status, headers, _ = web.get("static/js/app.js")
+    assert status == 200 and headers["content-type"].startswith("text/javascript")
+
+
+# --- health and seed files -----------------------------------------------------------------------------------
+
+def test_saglik_follows_the_seed(fresh):
+    web = fresh()
+    web.seed.files.clear()  # nothing seeded yet: 404 on every file
+    web.settle()
+    assert web.get("saglik")[0] == 503
+    assert web.get("api/k/ayse/v1/whoami")[0] == 503
+    assert web.get("api/kayit/silmeler")[0] == 503 and web.get("api/hikaye/paket")[0] == 503
+    assert web.get("api/mcp/araclar")[0] == 503
+    web.seed.seed(TOKENS)  # hazir.json comes last
+    web.settle()
+    assert web.get("saglik")[0] == 200
+    assert web.get("api/k/ayse/v1/whoami")[0] == 200
+
+
+def test_saglik_needs_hazir_json_and_a_healthy_core(web):
+    del web.seed.files["hazir.json"]
+    web.settle()
+    assert web.get("saglik")[0] == 503
+    web.seed.seed(TOKENS)
+    web.core.healthy = False
+    web.settle()
+    assert web.get("saglik")[0] == 503
+    web.core.healthy = True
+    assert web.get("saglik")[0] == 200
+
+
+def test_file_server_down_means_not_seeded(web):
+    web.seed.offline = True
+    web.settle()
+    assert web.get("saglik")[0] == 503
+    assert web.get("api/k/ayse/v1/whoami")[0] == 503
+    assert web.get("api/mcp/araclar")[0] == 503
+    status, _, body = web.get("api/durum")
+    assert status == 200 and json.loads(body)["ready"] is None
+
+
+def test_seed_files_never_reach_the_browser(web):
+    web.seed.files["vitrin_okur.dsn"] = b"postgresql://vitrin_okur@db/secret-dsn"
+    web.settle()
+    for name in ("ayse.jwt", "hazir.json", "vitrin_okur.dsn", "kurulum_anahtari.pub.pem"):
+        for path in (name, f"static/{name}", f"static/../{name}"):
+            assert web.get(path)[0] == 404
+    everything = b"".join(web.get(p)[2] for p in ("api/durum", "", "api/k/ayse/v1/whoami", "api/k/ayse/v1/books"))
+    assert b"secret-dsn" not in everything and not any(t.encode() in everything for t in TOKENS.values())
+    for _, headers, _ in (web.get("api/k/ayse/v1/whoami"), web.get("api/durum")):
+        assert "authorization" not in headers and "www-authenticate" not in headers
+
+
+def test_reseed_is_picked_up_without_a_restart(fresh):
+    web = fresh(DOSYA_ONBELLEK_SN="60")  # the cache would hide a new token for a minute, if it were not dropped
+    assert web.get("api/k/ayse/v1/whoami")[0] == 200
+    web.core.valid = {"tok-ayse-2"}  # the nightly reseed: Core has new tokens, and the file server serves them
+    web.seed.files["ayse.jwt"] = b"tok-ayse-2\n"
+    assert web.get("api/k/ayse/v1/whoami")[0] == 503   # Core refused the old token: not the visitor's fault
+    status, _, body = web.get("api/k/ayse/v1/whoami")  # the cache was dropped, so this reads the new token
+    assert status == 200 and json.loads(body)["principal"] == "user:ayse-2"
+
+
+def test_new_token_is_used_after_the_cache_expires(web):
+    web.core.valid.add("tok-ayse-3")
+    web.seed.files["ayse.jwt"] = b"tok-ayse-3\n"
+    web.settle()
+    assert json.loads(web.get("api/k/ayse/v1/whoami")[2])["principal"] == "user:ayse-3"
+
+
+def test_token_file_gone_is_503_not_a_core_call(web):
+    del web.seed.files["misafir.jwt"]
+    web.settle()
+    assert web.get("api/k/misafir/v1/books")[0] == 503
+    assert not [c for c in web.core.calls if c["path"].startswith("/v1/books")]
+
+
+# --- proxy allow-list ----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("path", [
+    "admin", "books/x", "packages/1", "files", "health", "whoami/x", "books/ik-el-kitabi", "answers", "jobs",
+    "books/../notes", "books/ik/files/..", "notes/%2e%2e/x", "jobs//result", "files/b/c/..%2fx", "files/b/c/%2e%2e/x",
+    "books/ik\\files", "notes/ik/nt_abc/neighbours"])
+def test_disallowed_get_is_403(web, path):
+    assert web.get(f"api/k/ayse/v1/{path}")[0] == 403
+    assert not web.core.calls
+
+
+@pytest.mark.parametrize("persona,path", [("kurator", "packages"), ("kurator", "notes/links"), ("ayse", "outcomes"),
+                                          ("asistan", "citations/verify"), ("ayse", "books")])
+def test_disallowed_post_is_403(web, persona, path):
+    assert web.post(f"api/k/{persona}/v1/{path}", {})[0] == 403
+    assert not web.core.log
+
+
+def test_other_methods_and_paths(web):
+    assert web.request("PUT", "api/k/ayse/v1/books", {})[0] == 405
+    assert web.request("DELETE", "api/k/ayse/v1/books")[0] == 405
+    assert web.get("api/k/ayse/mcp")[0] == 403          # only /v1/ is proxied
+    assert web.get("api/k/root/v1/books")[0] == 404      # unknown persona
+    assert web.get("api/nope")[0] == 404
+
+
+def test_every_persona_reaches_core_with_its_own_token(web):
+    for persona in PERSONAS:
+        status, _, body = web.get(f"api/k/{persona}/v1/whoami")
+        assert status == 200 and json.loads(body)["principal"] == f"user:{persona}"
+    assert {c["token"] for c in web.core.calls} == set(TOKENS.values())
+
+
+def test_allowed_routes_pass_the_query_through(web):
+    for path in ("books", "books/ik-el-kitabi/files?limit=5", "search?q=a&k=3", "citation?handle=x", "feed",
+                 "notes?book=ajan-defteri", "jobs/jb_1", "jobs/jb_1/result", "answers/a1", "files/ok/ct_1/a/b.md"):
+        assert web.get(f"api/k/ayse/v1/{path}")[0] != 403, path
+    assert "/v1/search?q=a&k=3" in [c["path"] for c in web.core.calls]
+
+
+# --- POST bodies ---------------------------------------------------------------------------------------------
+
+def test_ask_body_is_rebuilt_as_a_background_job(web):
+    status, _, body = web.post("api/k/ayse/v1/ask", {"question": " Merhaba? ", "background": False, "k": 99,
+                                                     "book": ["sirket-el-kitabi"], "idempotency_key": "x" * 10})
+    assert status == 202 and json.loads(body)["job_id"] == "jb_1"
+    sent = json.loads(web.core.log[-1]["body"])
+    assert sent == {"question": "Merhaba?", "background": True, "book": ["sirket-el-kitabi"]}
+    assert web.core.log[-1]["token"] == "tok-ayse"
+
+
+@pytest.mark.parametrize("body", [{}, {"question": ""}, {"question": "   "}, {"question": 5}, {"question": "x" * 1001},
+                                  {"question": "x", "book": "not-a-list"}, {"question": "x", "book": ["../x"]},
+                                  {"question": "x", "book": ["a"] * 11}])
+def test_bad_ask_is_400_and_never_reaches_core(web, body):
+    assert web.post("api/k/ayse/v1/ask", body)[0] == 400
+    assert not web.core.log
+
+
+def test_ask_that_is_not_json_is_400(web):
+    assert web.post("api/k/ayse/v1/ask", raw=b"not json")[0] == 400
+    assert web.post("api/k/ayse/v1/ask", raw=b"[1]")[0] == 400
+
+
+def test_notes_are_for_the_assistant_only(web):
+    note = {"kind": "finding", "text": "bir not"}
+    for persona in ("ayse", "misafir", "kurator"):
+        assert web.post(f"api/k/{persona}/v1/notes", note)[0] == 403
+    assert not web.core.log
+    assert web.post("api/k/asistan/v1/notes", note)[0] == 201
+    assert web.core.log[-1]["token"] == "tok-asistan"
+
+
+def test_note_body_is_rebuilt_into_the_journal(web):
+    web.post("api/k/asistan/v1/notes", {"kind": "lesson", "text": " metin ", "origin": "human", "book": "baska-defter",
+                                        "citations": ["x"], "idempotency_key": "k" * 10})
+    assert json.loads(web.core.log[-1]["body"]) == {"book": "ajan-defteri", "kind": "lesson", "text": "metin",
+                                                    "origin": "human"}
+
+
+@pytest.mark.parametrize("body", [{"kind": "nope", "text": "a"}, {"kind": "finding"}, {"kind": "finding", "text": ""},
+                                  {"kind": "finding", "text": "x" * 2001}, {"kind": "finding", "text": "a", "origin": "root"}])
+def test_bad_note_is_400_and_never_reaches_core(web, body):
+    assert web.post("api/k/asistan/v1/notes", body)[0] == 400
+    assert not web.core.log
+
+
+def test_cancel_sends_no_body(web):
+    assert web.post("api/k/ayse/v1/jobs/jb_1/cancel", {"evil": 1})[0] == 200
+    assert web.core.log[-1]["body"] == ""
+
+
+# --- limits --------------------------------------------------------------------------------------------------
+
+def test_large_bodies_are_refused(web):
+    assert web.post("api/k/ayse/v1/ask", raw=b"x" * 20000)[0] == 413
+    assert web.post("api/k/asistan/v1/notes", raw=b"x" * 20000)[0] == 413
+    assert not web.core.log
+    assert web.get("api/k/ayse/v1/search?q=" + "a" * 5000)[0] == 403
+    assert web.get("saglik")[0] == 200  # the server is still up
+
+
+def test_visitors_share_a_rate_limit(fresh):
+    web = fresh(ASK_PER_MINUTE="2", NOTES_PER_HOUR="2")
+    assert [web.post("api/k/ayse/v1/ask", {"question": "q"})[0] for _ in range(3)] == [202, 202, 429]
+    assert web.post("api/k/misafir/v1/ask", {"question": "q"})[0] == 429  # another persona, the same budget
+    note = {"kind": "finding", "text": "n"}
+    assert [web.post("api/k/asistan/v1/notes", note)[0] for _ in range(3)] == [201, 201, 429]
+    assert len(web.core.log) == 4  # a refused request never reached Core
+
+
+# --- what Core sends back ------------------------------------------------------------------------------------
+
+def test_a_file_is_shown_as_text_and_sandboxed(web):
+    status, headers, body = web.get("api/k/ayse/v1/files/ok/ct_1/a.md")
+    assert status == 200 and headers["content-type"].startswith("text/plain")
+    assert headers["content-security-policy"] == "sandbox" and headers["x-content-type-options"] == "nosniff"
+    assert b"<script>" in body  # untouched; it is only never rendered
+
+
+def test_a_file_error_keeps_its_status_and_json(web):
+    status, headers, body = web.get("api/k/ayse/v1/files/gone/ct_1/a.md")
+    assert status == 404 and "application/json" in headers["content-type"] and b"erased" in body
+
+
+def test_feed_is_passed_through_with_its_type(web):
+    status, headers, body = web.get("api/k/ayse/v1/feed")
+    assert status == 200 and headers["content-type"].startswith("application/atom+xml") and b"<feed" in body
+    web.core.feed = False  # v1.1.1 has no feed: the 404 must reach the page as it is
+    assert web.get("api/k/ayse/v1/feed")[0] == 404
+
+
+def test_core_down_is_502(fresh):
+    web = fresh()
+    web.core.stop()
+    assert web.get("api/k/ayse/v1/books")[0] == 502
+
+
+def test_mcp_tools_survive_the_host_check(web):
+    status, _, body = web.get("api/mcp/araclar")  # the fake wants Core's public host: the server learns it on a 421
+    assert status == 200 and json.loads(body)["tools"][0]["name"] == "search_library"
+    assert web.core.log == [] and web.get("api/mcp/araclar")[0] == 200
+
+
+# --- routes with their own checks ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("limit", ["abc", "0", "201", "-1"])
+def test_model_call_limit_is_checked(web, limit):
+    assert web.get(f"api/kayit/model-calls?limit={limit}")[0] == 400
+
+
+def test_database_routes_say_503_without_a_dsn(web):
+    for path in ("api/kayit/model-calls?limit=5", "api/kayit/silmeler", "api/hikaye/paket"):
+        assert web.get(path)[0] == 503
+    assert web.get("api/hikaye/paket?id=x")[0] == 400
+
+
+def test_durum_shows_the_seed_and_core(web):
+    status, _, body = web.get("api/durum")
+    data = json.loads(body)
+    assert status == 200 and data["core"]["ok"] is True and data["ready"]["core_version"] == "v1.1.1"
