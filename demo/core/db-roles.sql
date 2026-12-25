@@ -1,4 +1,4 @@
--- Unchanged copy of deploy/db-roles.sql at Kütüphane v1.1.1 (the demo core image has no deploy/ folder).
+-- Unchanged copy of deploy/db-roles.sql at Kütüphane v1.2.0 (the demo core image has no deploy/ folder).
 -- The application database role (docs/24 §4.1, §8.2). The server, and every process that an agent can reach,
 -- connects with KUTUPHANE_DSN as kutuphane_app. Only the owner role (KUTUPHANE_CURATOR_DSN: `kutuphane migrate`,
 -- `kutuphane note standing`, `kutuphane note rollback`, `kutuphane skill clear`, `kutuphane ingest`,

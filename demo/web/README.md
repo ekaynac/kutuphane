@@ -1,7 +1,7 @@
 # Showcase web service
 
 This service is the public part of the Kütüphane demo. It shows ten screens, and it is the only service that visitors reach.
-It does not change the product: it only calls Core (v1.1.1) over HTTP and reads three views from the database.
+It does not change the product: it only calls Core (v1.2.0) over HTTP and reads three views from the database.
 
 ## What it does
 
@@ -93,6 +93,6 @@ To try it, run the image on the network of the demo stack and publish the port o
 
 ## Fields to treat with care
 
-Core v1.1.1 has no `purpose` or `route class` column in `model_call`. The screen shows what the table has: time, route,
-model, caller, user acted for, source books, outcome. The feed route does not exist in v1.1.1: the screen shows a
-"next release" state when Core answers `404`.
+Core v1.2.0 has no `purpose` or `route class` column in `model_call`. The screen shows what the table has: time, route,
+model, caller, user acted for, source books, outcome. The feed route came in v1.2.0: with an older Core the screen
+shows a "not in this Core version" state when Core answers `404`.

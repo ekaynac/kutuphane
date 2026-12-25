@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the kstd.yaml files of the sample books (kstd/0.3, docs/guide/kstd.md at v1.1.1).
+"""Write the kstd.yaml files of the sample books (kstd/0.3, docs/guide/kstd.md at v1.2.0).
 
 Maintainer tool. Only the standard library. Run it after you change a sample file:
 

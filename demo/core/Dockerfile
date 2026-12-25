@@ -1,6 +1,6 @@
 # The demo core: the pinned release image of Kütüphane, with the seed script and the sample books.
 # Build context: the demo folder (compose.yml: build.context ".", dockerfile core/Dockerfile).
-FROM ghcr.io/ekaynac/kutuphane:v1.1.1
+FROM ghcr.io/ekaynac/kutuphane:v1.2.0
 
 USER root
 RUN mkdir -p /veri /demo

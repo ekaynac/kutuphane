@@ -1,6 +1,6 @@
 # Kütüphane showcase demo
 
-This folder is the package for the Mega PoC showcase (runner contract v2). It runs Kütüphane v1.1.1 with sample data
+This folder is the package for the Mega PoC showcase (runner contract v4). It runs Kütüphane v1.2.0 with sample data
 of a made-up company, "Örnek Lojistik A.Ş.". No product code changes: everything is in `demo/`.
 
 All names, numbers and documents are made up. There is no real person, customer or Spark data.
@@ -9,8 +9,8 @@ All names, numbers and documents are made up. There is no real person, customer 
 
 | Service | Image | Job |
 |---|---|---|
-| `db` | built from `pgvector/pgvector:0.8.0-pg17` | Postgres. Data is in a tmpfs (contract v3 has no volume). |
-| `core` | `core/Dockerfile`, from `ghcr.io/ekaynac/kutuphane:v1.1.1` | Kütüphane Core. It seeds itself. Port 8080 is the API, port 8081 serves the seed files. |
+| `db` | built from `pgvector/pgvector:0.8.0-pg17` | Postgres. Data is in a tmpfs (the contract has no volume). |
+| `core` | `core/Dockerfile`, from `ghcr.io/ekaynac/kutuphane:v1.2.0` | Kütüphane Core. It seeds itself. Port 8080 is the API, port 8081 serves the seed files. |
 | `web` | `web/Dockerfile` | The showcase page and its proxy. This is the only public service (port 8080, under `DEMO_TABAN`). |
 
 Contract v3 has a read-only root file system and no volume, so `core` and `web` cannot share files. `core` serves its
@@ -53,7 +53,7 @@ Each folder has a `kstd.yaml` (kstd/0.3 format). Do not edit it by hand. After y
 `core` seeds itself at every start. The files are in a tmpfs, so a restart (also after a crash) loses them. The seed
 takes about 15 to 25 seconds with a model stub. With a real model bridge it takes longer because it embeds about 70 passages in 17 calls.
 
-| Step | Command (Kütüphane v1.1.1) |
+| Step | Command (Kütüphane v1.2.0) |
 |---|---|
 | Reset | `DROP DATABASE kutuphane WITH (FORCE)`, `CREATE DATABASE`, create the roles `kutuphane_app` and `vitrin_okur` |
 | Schema | `kutuphane migrate`; `core/db-roles.sql` (a copy of `deploy/db-roles.sql`); `core/vitrin-okur.sql` |

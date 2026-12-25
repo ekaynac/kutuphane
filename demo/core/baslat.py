@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entrypoint of the demo `core` service (Kütüphane v1.1.1 with sample data).
+"""Entrypoint of the demo `core` service (Kütüphane v1.2.0 with sample data).
 
 What it does, in order:
 1. Seed (first start, or after the nightly reset): reset the demo database, migrate, give the database roles their
@@ -10,12 +10,12 @@ What it does, in order:
 4. At 03:00 Europe/Istanbul (at least 6 hours after the seed) stop uvicorn and exit 0. `restart: unless-stopped`
    starts the container again, and step 1 runs again.
 
-Every start seeds again: the root file system is read-only (runner contract v3), so `/tmp` (a tmpfs) is empty after
+Every start seeds again: the root file system is read-only (runner contract), so `/tmp` (a tmpfs) is empty after
 a restart. The files for the `web` service (tokens, `hazir.json`) are served over HTTP on port 8081 of the private
 network, because there is no volume that the two services can share.
 
 The demo database uses trust authentication on the private compose network. The product is not changed: every step
-is a `kutuphane` command of v1.1.1, an HTTP call to Core, or one SQL file.
+is a `kutuphane` command of v1.2.0, an HTTP call to Core, or one SQL file.
 """
 import json
 import os
@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from pathlib import Path
+from typing import NoReturn
 
 import psycopg
 
@@ -385,7 +386,7 @@ def stop_server(child: subprocess.Popen) -> None:
 
 class FileHandler(SimpleHTTPRequestHandler):
     """Serves the files of JETON (tokens, `hazir.json`) to the `web` service. The root file system is read-only and
-    there is no shared volume (contract v3), so the files go over the private network. Not listed, not logged."""
+    there is no shared volume (runner contract), so the files go over the private network. Not listed, not logged."""
 
     def __init__(self, *args, **kw):
         super().__init__(*args, directory=str(JETON), **kw)
@@ -450,7 +451,7 @@ def seed() -> tuple[dict, subprocess.Popen]:
     return ready, server
 
 
-def fail_and_exit(message: str, wait: int) -> None:
+def fail_and_exit(message: str, wait: int) -> NoReturn:
     log(f"HATA: {message}")
     (JETON / "hazir.json").unlink(missing_ok=True)
     time.sleep(wait)   # a pause, so that `restart` does not spin

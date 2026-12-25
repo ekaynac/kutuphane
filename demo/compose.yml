@@ -1,7 +1,7 @@
-# Kütüphane showcase demo (contract v3 of the Mega PoC runner). See demo/README.md.
+# Kütüphane showcase demo (contract v4 of the Mega PoC runner). See demo/README.md.
 #   db   : Postgres with pgvector. Trust authentication on the private network of this project (no port is published).
-#          The data is in a tmpfs (contract v3: no volume), so it counts against the memory limit of `db`.
-#   core : Kütüphane v1.1.1 + the seed script. Listens on 8080 inside the network (the API) and on 8081 (the token
+#          The data is in a tmpfs (no volume), so it counts against the memory limit of `db`.
+#   core : Kütüphane v1.2.0 + the seed script. Listens on 8080 inside the network (the API) and on 8081 (the token
 #          files and hazir.json for `web`). Seeds itself, resets at 03:00.
 #   web  : the showcase page and its proxy. The only public service (port 8080, under DEMO_TABAN).
 # The runner gives LLMDAP_URL and KUTUPHANE_LLMDAP_KEY (a secret) to every service. Nothing secret is written here.

@@ -16,7 +16,7 @@ export default {
     } catch (e) {
       if (isAbort(e)) return;
       clear(root).append(e.status === 404
-        ? notice("warn", "Bu özellik bir sonraki sürümde (v1.1.1'de yok)", "Haber akışı çekirdeğin sonraki sürümünde gelecek. Vitrin v1.1.1 çalıştırdığı için bu uç şimdilik 404 veriyor; ekran, sürüm yükselince kendiliğinden dolacak.")
+        ? notice("warn", "Bu çekirdek sürümünde haber akışı yok", "Haber akışı Kütüphane v1.2.0 ile geldi. Çekirdek bu ucu bilmiyor (404); vitrin daha eski bir sürümle çalışıyor olmalı.")
         : errorState(e));
     }
   },
