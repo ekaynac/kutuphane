@@ -472,16 +472,29 @@ def test_a_lost_ask_reply_keeps_the_slot_and_the_job_is_found_and_cancelled(fres
     assert web.get("api/k/misafir/v1/search?q=c")[0] == 200
 
 
-def test_a_lost_ask_keeps_its_slot_until_core_proves_that_there_is_no_job(fresh):
+def test_a_lost_ask_whose_job_exists_keeps_its_slot_through_401_and_the_job_limit(fresh):
     web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
-    web.core.ask_drops = 1
+    web.core.ask_drops = 1  # Core makes the job, and its reply is lost
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 502
-    web.core.ask_status = 401  # the retry is refused for its token: no proof about the job
+    web.core.ask_unauthorized = True  # the retry is refused for its token: no proof about the job
     time.sleep(0.4)
     assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
-    web.core.ask_status = 429  # the open-job limit: Core looked the key up first and found no job
+    web.core.ask_unauthorized, web.core.ask_limit = False, True
+    time.sleep(0.4)  # at the job limit Core still gives the job of a known key; the check thread cancels it
+    assert web.core.log[-1]["path"] == "/v1/jobs/jb_1/cancel"
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 429  # the job still runs
+    web.core.job_state = "cancelled"
     time.sleep(0.3)
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+    assert web.get("api/k/misafir/v1/search?q=c")[0] == 200
+
+
+def test_a_lost_ask_with_no_job_frees_its_slot_when_core_proves_it(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    web.core.ask_drops_early, web.core.ask_limit = 1, True  # the connection closes before Core makes a job
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 502
+    time.sleep(0.4)  # the retry gets 429: Core looked the key up first and found no job
+    assert web.core.job_owner == {}  # Core never made a job
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 200
 
 
 def test_a_job_keeps_its_slot_when_the_visitor_hangs_up(fresh):

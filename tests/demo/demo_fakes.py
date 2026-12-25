@@ -43,8 +43,10 @@ class FakeCore:
         self.ask_delay = 0.0  # seconds that POST /v1/ask takes
         self.cancel_errors = 0  # the next cancels that fail with a 503
         self.ask_drops = 0  # the next asks whose reply is lost: the job is made, and the connection closes
+        self.ask_drops_early = 0  # the next asks whose connection closes before Core makes a job
+        self.ask_unauthorized = False  # asks get 401: Core checks the token before it looks at the ask
+        self.ask_limit = False  # the open-job limit: a new key gets 429; a known key still gets its job (Core order)
         self.ask_jobs: dict[str, str] = {}  # idempotency key -> job id: a retry with the key gives the same job
-        self.ask_status = 0  # when set, the next asks get this status and no job
         self.ask_error = 0  # when set, the next ask makes its job and then answers with this status
         self.job_owner: dict[str, str] = {}  # job id -> token of the asker; Core answers 404 to everyone else
         core = self
@@ -118,10 +120,16 @@ class FakeCore:
                 core.log.append({"path": self.path, "body": raw.decode(), "token": token})
                 if self.path == "/v1/ask":  # jb_1, jb_2, ... one job per idempotency key
                     time.sleep(core.ask_delay)
-                    if core.ask_status:
-                        return self.reply(core.ask_status, {"error": "refused"})
+                    if core.ask_unauthorized:
+                        return self.reply(401, {"error": "unauthenticated"})
+                    if core.ask_drops_early:
+                        core.ask_drops_early -= 1
+                        self.close_connection = True
+                        return None
                     key = json.loads(raw or b"{}").get("idempotency_key")
                     again = key in core.ask_jobs
+                    if core.ask_limit and not again:  # jobs.submit looks the key up before it counts the open jobs
+                        return self.reply(429, {"error": "at most 3 open jobs per principal"})
                     job_id = core.ask_jobs[key] if again else f"jb_{len(core.job_owner) + 1}"
                     core.ask_jobs[key] = job_id
                     core.job_owner[job_id] = token
