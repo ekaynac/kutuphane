@@ -83,9 +83,11 @@ seed `{DEMO_TABAN}saglik` answers 503. Notes that visitors proposed are gone aft
 ## Model bridge
 
 `core` reads `LLMDAP_URL` and `KUTUPHANE_LLMDAP_KEY` from the runner. It maps `LLMDAP_URL` to
-`KUTUPHANE_LLMDAP_URL`. The routes and pinned models are in `compose.yml` (`chat`, `emb`, `rerank`;
+`KUTUPHANE_LLMDAP_URL`. The routes and pinned models are in `compose.yml` (`chat-ajan`, `emb`, `rerank-gpu`;
 `nvidia/Qwen3.8-Flash-Next-NVFP4`, `BAAI/bge-m3`, `BAAI/bge-reranker-v2-m3`). They must be the names of the routes of
-the LLMDAP subject `poc-kutuphane`. If a name is not the same on the bridge, change it in `compose.yml`.
+the LLMDAP subject `poc-kutuphane`; the subject has only these three, and the bridge refuses any other route with
+HTTP 403. If a name is not the same on the bridge, change it in `compose.yml`. The CI stub
+(`deploy/demo_ci/bridge_stub.py`) accepts the same three routes.
 
 The seed first makes one small embedding call. A wrong key or a bridge that is down gives one clear `HATA` line in
 less than a second (for example `the model bridge refused the key (HTTP 403)`), and the seed stops.
