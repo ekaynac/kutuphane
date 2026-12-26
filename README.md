@@ -119,7 +119,8 @@ needs. Reference: `docs/guide/mcp.md`.
 
 MCP Skills (`skills/list`, `skills/get`, `skill://` resources) give the skills that you may `activate`. Every tool
 also has an HTTP route under `/v1/` (for example `GET /v1/search`, `POST /v1/notes`); the web UI is at `/ui/`.
-Reference: `docs/guide/http-api.md`.
+Reference: `docs/guide/http-api.md`. A demo with sample data that shows each feature on a web page is in
+[`demo/`](demo/README.md).
 
 ## Security model
 

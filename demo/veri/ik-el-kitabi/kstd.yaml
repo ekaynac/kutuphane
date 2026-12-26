@@ -1,0 +1,38 @@
+standard: kstd/0.3
+issuer: "Örnek Lojistik A.Ş. <kurumsal@ornek-lojistik.example>"
+issued: 2026-12-01
+rights:
+  license: LicenseRef-Ornek-Dahili
+  holder: "Örnek Lojistik A.Ş."
+  ai_use: {search: y, ai_input: y, train: n}
+  personal_data: no
+notices:
+  - "Kurgusal örnek veri: Örnek Lojistik A.Ş."
+items:
+  - path: "ise-alim-ve-oryantasyon.md"
+    digest: sha256:1ba99909f8df8209cf082e0cf0fa91f7576311c1ed845ab0f7e470a7d7bcf786
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "izin-politikasi.md"
+    digest: sha256:7dcac3b8c8b7b2be29634ba55f6c44721cba95bf694cf8cd3d9aead3e675ab05
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "kisisel-veri-ornegi.md"
+    digest: sha256:1941982105e37dc120a47b2818cdf27b0acc5473ea1309d2ce34468695a0fc5e
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+    rights: {ai_use: {search: y, ai_input: n, train: n}, personal_data: yes}
+  - path: "maas-bantlari.md"
+    digest: sha256:f002f90947c2e55d3e27e1567478397bbc4dca98a26e421f99e1f310c046d256
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+    rights: {ai_use: {search: y, ai_input: n, train: n}}
+  - path: "performans-degerlendirme.md"
+    digest: sha256:44e6bb63d43c67da1ba6b4f42ad8ebac93bf192c245d5ac243b4f84ebd799fb5
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"

@@ -1,0 +1,26 @@
+standard: kstd/0.3
+issuer: "Kuzey Paletleme Ltd. <bilgi@kuzey-paletleme.example>"
+issued: 2026-12-01
+rights:
+  license: CC-BY-4.0
+  holder: "Kuzey Paletleme Ltd."
+  ai_use: {search: y, ai_input: y, train: n}
+  personal_data: no
+notices:
+  - "Kurgusal örnek veri: Kuzey Paletleme Ltd."
+items:
+  - path: "iade-sureci.md"
+    digest: sha256:0a324f51b9c7d0b118a964ea62e00751a258dedb97bcdb1865ce1f8d0493cacf
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "paletleme-standardi.md"
+    digest: sha256:7156328d99b4009b4a529a38805aec853ca752be1d7ad3b0efb863f6672cf090
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "teslimat-sartlari.md"
+    digest: sha256:30957e4f0ab2091a3bcea2681e7caf6def7c7ca870375d5c3ef900e44b10d10d
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"

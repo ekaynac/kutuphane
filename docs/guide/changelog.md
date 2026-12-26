@@ -8,6 +8,15 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+### New: a demo package for the PoC showcase (#297)
+
+- `demo/` is a small Kütüphane with made-up company data for the internal PoC showcase. It shows each feature on a
+  web page: cited answers, the library with acceptance records, the same question as two users, the model call log,
+  the agent journal, a signed package, the feed, erasure records, the MCP tools and health. Human acceptance is a
+  recorded example; the curator web pages are not part of the demo. The data resets every night.
+- The demo uses the released Core image and changes no product behaviour: no new tool, route, setting or migration.
+  See [demo/README.md](../../demo/README.md).
+
 ## v1.2.0 (2026-12-25)
 
 A minor release for v1.1.1: images `ghcr.io/ekaynac/kutuphane:v1.2.0` and `ghcr.io/ekaynac/kutuphane-models:v1.2.0`. It adds the feed of book publications (`GET /v1/feed`) and keeps `mcp` below 2.4. It has no migration, no new setting, no change to the compose files or to `deploy/nginx.conf`, and no breaking change: no existing tool, route, result key or error text changes. Only the publication time of new publications changes, as the entry below says. Upgrade as [install.md](install.md#upgrade) shows. A rollback to v1.1.1 needs no step other than the tag.
