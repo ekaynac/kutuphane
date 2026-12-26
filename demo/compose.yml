@@ -44,9 +44,9 @@ services:
       - "8080"
       - "8081"
     environment:
-      # Model routes of the LLMDAP bridge for the subject `poc-kutuphane` (chat, embeddings, rerank). The pinned
-      # model names must be the ones that the bridge route serves.
-      KUTUPHANE_LLMDAP_ROUTE: chat
+      # Model routes of the LLMDAP bridge for the subject `poc-kutuphane` (answer, embeddings, rerank): the subject
+      # has only these three (#303). The pinned model names must be the ones that the bridge route serves.
+      KUTUPHANE_LLMDAP_ROUTE: chat-ajan
       KUTUPHANE_LLMDAP_EMBED_ROUTE: emb
       KUTUPHANE_LLMDAP_RERANK_ROUTE: rerank-gpu
       KUTUPHANE_LLMDAP_KEY:   # the LLMDAP subject key of poc-kutuphane; the runner gives the value
