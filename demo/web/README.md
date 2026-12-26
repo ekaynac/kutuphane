@@ -46,7 +46,11 @@ Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core ca
 Core says that the job ended or is gone: a poll of the asking persona, or a check that one thread makes every
 `JOB_CHECK_SECONDS`. A job that runs longer than `JOB_CANCEL_SECONDS` is cancelled and keeps its call until it stops. When
 all calls are taken, the answer is `429` at once, with no call to Core. When the reply of Core to an `ask` is lost, or is not a 4xx and has no job id, the call
-stays taken: the check thread sends the same `ask` again (same key) to find the job, and cancels it. Visitors also share `NOTES_PER_HOUR`
+stays taken: the check thread sends the same `ask` again (same key) to find the job, and cancels it. A restarted server
+first reads the open `ask` jobs from the database (role `vitrin_okur`: `id`, `principal`, `on_behalf_of` and `status`
+of `ask_job`, not the question) and keeps a call for each; until then `search` and `ask` answer `503`. When the seed
+file server answers `404` for the DSN, the database is new and there is nothing to read. Searches that Core still runs
+for the last server are not known; they end within seconds. Visitors also share `NOTES_PER_HOUR`
 notes per hour (the gateway hides client addresses). Other routes have no limit.
 
 ## Seed files

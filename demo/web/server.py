@@ -149,6 +149,10 @@ class Limiter:
 MODEL_LIMIT = Limiter(ASK_PER_MINUTE, 60)  # one budget for every route that calls a model
 MODEL_SLOTS = threading.BoundedSemaphore(MODEL_CONCURRENCY)
 MODEL_ROUTES = {("GET", "search"), ("POST", "ask")}
+# (principal, on_behalf_of) of each persona in Core (core/baslat.py): a job found in the database is checked with the
+# token of its persona, because Core answers 404 to everyone else
+JOB_OWNERS = {("user:ayse.yilmaz", None): "ayse", ("user:misafir", None): "misafir",
+              ("user:demo.kurator", None): "kurator", ("agent:demo-asistan", "user:ayse.yilmaz"): "asistan"}
 
 
 def json_field(data: bytes, key: str):
@@ -169,18 +173,61 @@ class HeldJobs:
     asks Core about a job that is not its own: when all slots are taken, the answer is 429 at once.
 
     An ask whose reply from Core was lost also keeps its slot: Core may have made the job. The check thread sends the
-    same ask again (same idempotency key) to learn the job, and cancels it, because nobody waits for its answer."""
+    same ask again (same idempotency key) to learn the job, and cancels it, because nobody waits for its answer.
+
+    A restarted web server does not know the jobs of the last one, and Core still runs them. Before the first model
+    call it reads the open ask jobs from the database and holds a slot for each (see `recover`); until then the model
+    routes answer 503. A job that gets no slot (more open jobs than slots) waits for the slot of the next job that ends.
+    Searches that Core still runs for the last web server are not known: they end within seconds."""
 
     def __init__(self):
         self.jobs: dict[str, tuple[str, float]] = {}  # job id -> (persona, time to cancel)
         self.cancelled: set[str] = set()  # jobs whose cancel Core answered
         self.lost: dict[str, tuple[str, bytes]] = {}  # idempotency key -> (persona, body) of an ask with no reply
+        self.waiting: list[str] = []  # held jobs without a slot: each takes the slot of the next held job that ends
+        self.ready = threading.Event()  # set when the open jobs of the last web server are held
         self.lock = threading.Lock()
 
     def start(self) -> None:
+        """One try now, before the server takes requests, and the next tries in the check thread."""
+        self.try_recover()
         threading.Thread(target=self.run, name="job-check", daemon=True).start()
 
+    def try_recover(self) -> None:
+        try:
+            if self.recover():
+                self.ready.set()
+        except Exception:  # the next try is in a second
+            log.exception("reading the open jobs failed")
+
+    def recover(self) -> bool:
+        """Hold the ask jobs that Core still runs. False when that is not known yet (try again).
+
+        The DSN comes from the seed. When the file server answers 404 for it, the seed has not finished: it removed
+        the files and then dropped the database, so no job of an earlier web server runs. A file server that does not
+        answer, or a database that refuses the query, proves nothing."""
+        try:
+            rows = db_query("SELECT id, principal, on_behalf_of FROM ask_job WHERE status IN ('queued', 'running')")
+        except DbError:
+            return seed_missing("vitrin_okur.dsn")
+        cancel_at = time.monotonic() + JOB_CANCEL_SECONDS
+        found = 0
+        with self.lock:
+            for row in rows:
+                persona = JOB_OWNERS.get((row["principal"], row["on_behalf_of"]))
+                if persona is None or row["id"] in self.jobs:
+                    continue  # only the personas of the showcase ask; a job held already has its slot
+                self.jobs[row["id"]] = (persona, cancel_at)
+                if not MODEL_SLOTS.acquire(blocking=False):
+                    self.waiting.append(row["id"])
+                found += 1
+        log.info("open ask jobs of the last web server: %d", found)
+        return True
+
     def run(self) -> None:
+        while not self.ready.is_set():
+            time.sleep(min(1.0, JOB_CHECK_SECONDS))
+            self.try_recover()
         while True:
             time.sleep(JOB_CHECK_SECONDS)
             try:
@@ -234,6 +281,12 @@ class HeldJobs:
                 return
             del self.jobs[job_id]
             self.cancelled.discard(job_id)
+            if job_id in self.waiting:
+                self.waiting.remove(job_id)  # it had no slot
+                return
+            if self.waiting:
+                self.waiting.pop(0)  # the slot goes to a held job that had none
+                return
         MODEL_SLOTS.release()
 
     def reap(self) -> None:
@@ -307,6 +360,21 @@ def seed_file(name: str) -> str | None:
     with _seed_lock:
         _seed_cache[name] = (now + (SEED_TTL if text is not None else min(SEED_TTL, 2.0)), text)
     return text
+
+
+def seed_missing(name: str) -> bool:
+    """True only when the file server answers 404 for the file (not cached): the seed has not written it."""
+    try:
+        conn = http.client.HTTPConnection(SEED.hostname, SEED.port or 80, timeout=SEED_TIMEOUT)
+        try:
+            conn.request("GET", SEED.path.rstrip("/") + "/" + name)
+            resp = conn.getresponse()
+            resp.read(MAX_SEED + 1)
+            return resp.status == 404
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException):
+        return False
 
 
 def drop_seed_cache() -> None:
@@ -896,7 +964,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def take_model_slot(self) -> bool:
         """Routes that call a model share one budget per minute and a small number of calls at once. A running ask
-        job counts as a call (see HeldJobs)."""
+        job counts as a call (see HeldJobs). Until the open jobs of the last web server are held, the answer is 503.
+        """
+        if not HELD_JOBS.ready.is_set():
+            self.fail(503, "Demo hazırlanıyor; birkaç saniye sonra yeniden dene.")
+            return False
         if not MODEL_SLOTS.acquire(blocking=False):
             self.fail(429, "Şu an çok fazla model çağrısı sürüyor; birkaç saniye sonra yeniden dene.")
             return False
@@ -983,9 +1055,9 @@ class Server(ThreadingHTTPServer):
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    HELD_JOBS.start()  # before the port opens: the first model call should find the open jobs held
     server = Server(("0.0.0.0", PORT), Handler)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
-    HELD_JOBS.start()
     log.info("serving %s on port %d, core at %s", BASE, PORT, CORE.geturl())
     try:
         server.serve_forever()

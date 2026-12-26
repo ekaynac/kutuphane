@@ -5,6 +5,7 @@ read the database are only checked where they refuse before a connection (no DSN
 """
 import http.client
 import json
+import os
 import socket
 import struct
 import subprocess
@@ -33,10 +34,13 @@ def free_port() -> int:
 class Stack:
     """A fake Core, a fake seed-file server and one web server process."""
 
-    def __init__(self, **env):
+    def __init__(self, files=None, jobs=None, **env):
+        """`files`: more seed files, and `jobs`: job id -> persona of jobs that Core runs, before the server starts."""
         self.core, self.seed = FakeCore(), SeedFiles()
         self.core.valid = set(TOKENS.values())
+        self.core.job_owner.update({job_id: TOKENS[persona] for job_id, persona in (jobs or {}).items()})
         self.seed.seed(TOKENS)
+        self.seed.files.update(files or {})
         self.port = free_port()
         settings = {"CORE_URL": self.core.url.rstrip("/"), "CEKIRDEK_DOSYA_URL": self.seed.url, "PORT": str(self.port),
                     "DEMO_TABAN": "poc/kutuphane", "DOSYA_ONBELLEK_SN": str(TTL),
@@ -438,6 +442,51 @@ def test_a_cancel_that_fails_is_sent_again(fresh):
     assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core still runs the job
     web.core.job_state = "cancelled"
     time.sleep(0.3)
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+
+
+# --- a restarted web server -----------------------------------------------------------------------------------
+
+JOB_A, JOB_B = "jb_" + "a" * 32, "jb_" + "b" * 32
+
+
+def open_job(conn, job_id: str, principal: str, on_behalf_of: str | None = None) -> None:
+    conn.execute("INSERT INTO ask_job (id, principal, on_behalf_of, correlation_id, question, scope, status) "
+                 "VALUES (%s, %s, %s, 'c', 'q', '{}', 'running')", (job_id, principal, on_behalf_of))
+
+
+def test_model_calls_wait_until_the_open_jobs_are_read(fresh):
+    web = fresh(files={"vitrin_okur.dsn": b"postgresql://vitrin_okur@127.0.0.1:1/kutuphane\n"},
+                JOB_CHECK_SECONDS="0.1")  # a seeded DSN, but no database answers
+    assert web.get("api/k/ayse/v1/search?q=a")[0] == 503
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 503
+    assert web.get("api/k/ayse/v1/books")[0] == 200  # other routes do not wait
+    assert [c["path"] for c in web.core.calls] == ["/v1/books"] and web.core.log == []
+    del web.seed.files["vitrin_okur.dsn"]  # Core reseeds: the database is new, so no job of the last server runs
+    time.sleep(1.0)
+    assert web.get("api/k/ayse/v1/search?q=b")[0] == 200
+
+
+def test_a_restarted_web_server_holds_the_running_jobs_of_the_last_one(conn, fresh):
+    open_job(conn, JOB_A, "user:ayse.yilmaz")
+    web = fresh(files={"vitrin_okur.dsn": os.environ["KUTUPHANE_TEST_DSN"].encode()}, jobs={JOB_A: "ayse"},
+                MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core still runs the job of the last web server
+    web.core.job_state = "succeeded"
+    time.sleep(0.4)
+    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+
+
+def test_open_jobs_beyond_the_slots_wait_for_a_slot(conn, fresh):
+    open_job(conn, JOB_A, "user:ayse.yilmaz")
+    open_job(conn, JOB_B, "agent:demo-asistan", "user:ayse.yilmaz")  # the assistant works on behalf of Ayşe
+    web = fresh(files={"vitrin_okur.dsn": os.environ["KUTUPHANE_TEST_DSN"].encode()},
+                jobs={JOB_A: "ayse", JOB_B: "asistan"}, MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    del web.core.job_owner[JOB_A]  # Core: the first job is gone
+    time.sleep(0.4)
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # the second job took its slot
+    del web.core.job_owner[JOB_B]
+    time.sleep(0.4)
     assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
 
 

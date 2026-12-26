@@ -89,6 +89,12 @@ jobs:
         run: docker compose $DEMO_STACK up -d --build
       - name: End-to-end test through the web service
         run: python3 deploy/demo_ci/e2e.py check
+      - name: Web restart test (the new web server reads the open ask jobs from the database first)
+        run: |
+          docker compose $DEMO_STACK restart web
+          python3 deploy/demo_ci/e2e.py web-restart
+          docker compose $DEMO_STACK logs web > web.log
+          grep -q "open ask jobs of the last web server" web.log
       - name: Nightly reset test (core leaves 90 seconds after its seed; web picks up the new tokens)
         run: |
           docker compose $DEMO_STACK -f deploy/demo_ci/compose.reset.yml up -d core

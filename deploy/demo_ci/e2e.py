@@ -2,6 +2,7 @@
 """End-to-end test of the showcase stack (demo/: db + core + web) through the `web` service. Standard library only.
 
     python3 deploy/demo_ci/e2e.py check   # a fresh stack: health, personas, rights, records, MCP, feed
+    python3 deploy/demo_ci/e2e.py web-restart   # after `docker compose restart web` on a seeded stack
     python3 deploy/demo_ci/e2e.py reset   # after the stack was started with compose.reset.yml: the nightly reset
 
 The stack comes from deploy/demo_ci/compose.override.yml (stub model bridge, web on 127.0.0.1:18080, DEMO_TABAN
@@ -173,6 +174,20 @@ def check() -> None:
     ok("feed: 200 Atom with at least one entry", status == 200 and "<feed" in text and "<entry" in text, (status, text[:200]))
 
 
+def web_restart() -> None:
+    """A web server that starts on a seeded stack reads the open ask jobs from the database (role vitrin_okur) before
+    it lets a model call through. The log line of that read is checked by the caller."""
+    ready_wait(False)
+    deadline, status, found = time.time() + 30, 0, None
+    path = "api/k/ayse/v1/search?q=" + urllib.parse.quote("yıllık izin") + "&book=ik-el-kitabi&k=3"
+    while time.time() < deadline:
+        status, found = jcall("GET", path)
+        if status != 503:
+            break
+        time.sleep(1)
+    ok("web restart: search answers after the open jobs are read", status == 200 and found["results"], (status, found))
+
+
 def reset() -> None:
     ready_wait(False)
     status, before = jcall("GET", "api/durum")
@@ -200,7 +215,7 @@ def reset() -> None:
 if __name__ == "__main__":
     started = time.time()
     try:
-        {"check": check, "reset": reset}[sys.argv[1]]()
+        {"check": check, "web-restart": web_restart, "reset": reset}[sys.argv[1]]()
     except (Failed, KeyError, IndexError, TypeError) as exc:
         print(exc if isinstance(exc, Failed) else f"FAIL unexpected {type(exc).__name__}: {exc}")
         sys.exit(1)
