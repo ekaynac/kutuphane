@@ -1434,8 +1434,8 @@ in the `llmdap-audit` volume. Logs (full stack, [install.md](install.md#full-sta
 ### Model calls that are tried again
 
 Core sends a model call again when the failure can pass: HTTP `429`, `502`, `503` or `504`, a connection that was
-lost, or a network timeout that came early (#306). This is for answers, query translation, search embeddings, reranking and note embeddings, through LLMDAP
-or a direct provider.
+lost, or a network timeout that came early (#306). This is for answers, query translation, search embeddings, reranking
+and note embeddings, through LLMDAP or a direct provider.
 
 - At most 4 attempts, with waits of about 1, 2 and 4 seconds. Core waits longer when the gateway asks for it
   (`Retry-After`). When the connection is refused (the gateway is down), there are 2 attempts.
@@ -1445,8 +1445,8 @@ or a direct provider.
 - The egress check runs before each attempt, and each attempt is its own `model_call` row. So a call that worked in
   the end can also have rows with an error.
 - A background job stays one job. It stops before the next attempt when it was cancelled.
-- `GET /v1/health` makes one attempt. Indexing (`ingest`, `index`) has its own retry, as before: 3 attempts, with waits
-  of 5 and 10 seconds.
+- `GET /v1/health` makes one attempt. Indexing (`ingest`, `index`) has the same rules with 3 attempts and longer waits
+  (5 and 10 seconds): a final failure is no longer sent again.
 
 These numbers are fixed; there is no setting.
 

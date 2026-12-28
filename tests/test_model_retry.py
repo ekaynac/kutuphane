@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from kutuphane import db, health, jobs, llmdap, retrieval, server
+from kutuphane import db, health, jobs, llmdap, retrieval, server, vectors
 from kutuphane.gate import Actor
 from test_jobs import Q, REPLY, run_ask
 from test_server import U, app_env, fake, keys, verifier  # noqa: F401
@@ -18,8 +18,8 @@ from test_server import U, app_env, fake, keys, verifier  # noqa: F401
 
 class ScriptedBridge:
     """Answers each request with the next step of `steps`, and with 200 when none is left. A step is an HTTP status,
-    (status, headers), "drop" (no answer), "cut" (the body stops in the middle), "slow" (a byte each 0.2 s) or
-    "stall" (some bytes, then silence)."""
+    (status, headers), "drop" (no answer), "cut" (the body stops in the middle), or an answer that does not end in
+    time: "slow" (a byte of the body each 0.2 s), "stall" (some bytes, then silence), "slow headers", "slow chunks"."""
 
     def __init__(self):
         self.steps, self.requests, self.on_request = [], 0, None
@@ -37,6 +37,18 @@ class ScriptedBridge:
                 step = fake.steps.pop(0) if fake.steps else 200
                 if step == "drop":
                     self.close_connection = True
+                    return
+                if step in ("slow headers", "slow chunks"):
+                    self.close_connection = True
+                    start, piece = (b"HTTP/1.1 200 OK\r\nX-Filler: ", b"a") if step == "slow headers" else \
+                        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"1\r\n \r\n")
+                    try:
+                        self.wfile.write(start)
+                        for _ in range(15):
+                            self.wfile.write(piece)
+                            time.sleep(0.2)
+                    except OSError:
+                        pass                            # the client left
                     return
                 status, headers = step if isinstance(step, tuple) else (200 if isinstance(step, str) else step, {})
                 body = json.dumps({"choices": [{"message": {"role": "assistant", "content": REPLY}}]}).encode()
@@ -175,22 +187,29 @@ def test_our_own_timeout_is_the_last_attempt(conn, scripted, monkeypatch):
     assert scripted.requests == 1
 
 
-def test_an_answer_that_comes_slowly_does_not_pass_the_limit(conn, scripted, monkeypatch):
+@pytest.mark.parametrize("step,status", [("slow", 200), ("stall", 200), ("slow chunks", 200), ("slow headers", None)])
+def test_an_answer_that_comes_slowly_does_not_pass_the_limit(conn, scripted, monkeypatch, step, status):
     monkeypatch.setattr(llmdap, "TIMEOUT_SECONDS", 1.0)
-    scripted.steps = ["slow"]                           # one byte each 0.2 s: no single read runs into a timeout
-    started = time.monotonic()
-    with pytest.raises(llmdap.EgressError, match="unreachable or invalid answer: TimeoutError"):
-        chat(conn, scripted.bridge())
-    assert time.monotonic() - started < 2 and scripted.requests == 1
-
-
-def test_a_silence_in_the_middle_of_the_answer_does_not_pass_the_limit(conn, scripted, monkeypatch):
-    monkeypatch.setattr(llmdap, "TIMEOUT_SECONDS", 1.0)
-    scripted.steps = ["stall"]                          # bytes for 0.8 s, then nothing: the last read gets 0.2 s only
+    scripted.steps = [step]                             # no single read of the socket runs into a timeout
     started = time.monotonic()
     with pytest.raises(llmdap.EgressError, match="unreachable or invalid answer: TimeoutError"):
         chat(conn, scripted.bridge())
     assert time.monotonic() - started < 1.5 and scripted.requests == 1
+    assert rows(conn) == [(status, "uncertain:TimeoutError")]
+
+
+@pytest.mark.parametrize("steps,requests,waits", [
+    ([401], 1, []), ([429], 2, [5.0]), ([(429, {"Retry-After": "30"})], 2, [30.0]), ([503] * 9, 3, [5.0, 10.0]),
+    ([(429, {"Retry-After": "3600"})], 1, [])])
+def test_indexing_follows_the_same_rules(conn, scripted, monkeypatch, steps, requests, waits):
+    slept = []
+    monkeypatch.setattr(vectors, "time", types.SimpleNamespace(sleep=slept.append))
+    monkeypatch.setattr(vectors, "embedded_text", lambda text: text)
+    scripted.steps = steps
+    with pytest.raises(llmdap.EgressError):             # the stub gives no embeddings: a 200 fails too, and is final
+        vectors._embed(conn, llmdap.Routed(scripted.bridge(), "m"), Actor(U), "kitap", [(0, 0, 0, 0, 0, "x")],
+                       vectors.Settings())
+    assert scripted.requests == requests and slept == waits
 
 
 @pytest.mark.parametrize("error", [TimeoutError("early"), urllib.error.URLError(TimeoutError("early"))])

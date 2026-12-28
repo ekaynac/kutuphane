@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import random
+import threading
 import time
 import uuid
 import urllib.error
@@ -69,7 +70,7 @@ class PolicyRefused(EgressError):
     """Our own egress check refused the call: nothing was sent, and a retry would be refused the same way."""
 
 
-class _Transient(EgressError):
+class Transient(EgressError):
     """An attempt failed in a way that can pass. `after`: the seconds that the gateway asked us to wait, or None."""
 
     def __init__(self, message: str, *, after: float | None = None, refused: bool = False):
@@ -255,7 +256,7 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
         try:
             return _attempt(conn, bridge, actor, path, body, model=model, source_books=source_books, purpose=purpose,
                             deadline=deadline)
-        except _Transient as exc:
+        except Transient as exc:
             failure = exc
             wait = max(WAIT_SECONDS * 2 ** (attempt - 1) * random.uniform(0.75, 1.25), exc.after or 0.0)
             limit = min(attempts, REFUSED_ATTEMPTS) if exc.refused else attempts
@@ -270,27 +271,33 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
         attempt += 1
 
 
-def _left(deadline: float) -> float:
-    """The seconds until the deadline as a socket timeout: never 0 (that would mean non-blocking) or less."""
-    return max(deadline - time.monotonic(), 0.001)
+class _Exchange:
+    """One request and its whole answer before a deadline. A socket timeout is for one read only, so an answer that
+    comes slowly (its headers or its body) could take for ever. The request runs in its own thread, and we wait for
+    it until the deadline. `status` and `headers` stay readable when the body fails."""
 
+    def __init__(self, request: urllib.request.Request):
+        self.request = request
+        self.status = self.headers = self.body = self.error = None
 
-def _read(resp, deadline: float) -> bytes:
-    """The whole body before the deadline. A socket timeout is for one read only, so a body that comes slowly could
-    take for ever; each read here gets the time that is left. `urllib` gives no public way to the socket."""
-    parts = []
-    while True:
-        if resp.fp is not None:
-            resp.fp.raw._sock.settimeout(_left(deadline))
-        part = resp.read1(65536)
-        if not part:
-            break
-        parts.append(part)
-        if time.monotonic() >= deadline:
+    def _run(self, timeout: float) -> None:
+        try:
+            with _OPENER.open(self.request, timeout=timeout) as resp:
+                self.headers, self.status = resp.headers, resp.status
+                self.body = resp.read()
+        except Exception as exc:  # raised again in the thread of the caller
+            self.error = exc
+
+    def finish(self, deadline: float) -> bytes:
+        left = max(deadline - time.monotonic(), 0.001)  # 0 would mean a non-blocking socket
+        thread = threading.Thread(target=self._run, args=(left,), name="model-call", daemon=True)
+        thread.start()
+        thread.join(left)
+        if self.error is not None:
+            raise self.error
+        if self.body is None:
             raise TimeoutError("the answer did not end in time")
-    if resp.length:  # `read1` does not say that the body was cut off
-        raise http.client.IncompleteRead(b"", resp.length)
-    return b"".join(parts)
+        return self.body
 
 
 def _attempt(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: str, source_books: list[str],
@@ -310,28 +317,33 @@ def _attempt(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model
                     "x-llmdap-purpose": purpose}
     request = urllib.request.Request(f"{bridge.url}{path}" if direct else f"{bridge.url}/bridge/{bridge.route}{path}",
                                      data=json.dumps(body).encode(), headers=headers, method="POST")
-    status = derived = None
+    exchange = _Exchange(request)
+
+    def head() -> tuple:
+        """The status and the derived id of the answer, as far as it came."""
+        status, headers = exchange.status, exchange.headers
+        return status, headers.get("x-llmdap-correlation-id-derived") if status is not None and not direct else None
     try:
-        with _OPENER.open(request, timeout=_left(deadline)) as resp:
-            status, derived = resp.status, None if direct else resp.headers.get("x-llmdap-correlation-id-derived")
-            payload = json.loads(_read(resp, deadline))
+        payload = json.loads(exchange.finish(deadline))
     except urllib.error.HTTPError as exc:
         derived = exc.headers.get("x-llmdap-correlation-id-derived") if exc.headers and not direct else None
         _record(conn, actor, bridge, call_id, model, source_books, exc.code, derived, f"http {exc.code}")
         message = f"{bridge.label} refused the call (HTTP {exc.code})"
         if exc.code in TRANSIENT_STATUS:
-            raise _Transient(message, after=_retry_after(exc.headers)) from None
+            raise Transient(message, after=_retry_after(exc.headers)) from None
         raise EgressError(message) from None
     except (OSError, http.client.HTTPException, ValueError) as exc:  # network, truncated body, invalid JSON
         # Only a refused connection proves nothing was sent; anything later is uncertain (the model may have acted).
+        status, derived = head()
         reason = getattr(exc, "reason", exc)
         error = NOT_SENT_UNREACHABLE if isinstance(reason, ConnectionRefusedError) and status is None \
             else f"uncertain:{type(exc).__name__}"
         _record(conn, actor, bridge, call_id, model, source_books, status, derived, error)
         message = f"{bridge.label} unreachable or invalid answer: {type(exc).__name__}"
         if isinstance(reason, (ConnectionError, TimeoutError, http.client.IncompleteRead)):  # refused, lost, cut off
-            raise _Transient(message, refused=error == NOT_SENT_UNREACHABLE) from None
+            raise Transient(message, refused=error == NOT_SENT_UNREACHABLE) from None
         raise EgressError(message) from None
+    status, derived = head()
     _record(conn, actor, bridge, call_id, model, source_books, status, derived, None)
     return payload
 
