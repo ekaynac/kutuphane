@@ -1431,6 +1431,29 @@ keeps `access_event`, `model_call`, `answer`, `standing_event`; LLMDAP's signed 
 in the `llmdap-audit` volume. Logs (full stack, [install.md](install.md#full-stack)):
 `docker compose --profile app logs -f core` and `docker compose --profile app logs llmdap ingress`.
 
+### Model calls that are tried again
+
+Core sends a model call again when the failure can pass: HTTP `429`, `502`, `503` or `504`, a connection that was
+lost, or a network timeout that came early (#306). This is for answers, query translation, search embeddings, reranking
+and note embeddings, through LLMDAP or a direct provider.
+
+- At most 4 attempts, with waits of about 1, 2 and 4 seconds. Core waits longer when the gateway asks for it
+  (`Retry-After`). When the connection is refused (the gateway is down), there are 2 attempts.
+- All attempts and waits of one call share one limit of 120 seconds, also when the answer comes slowly. When the next
+  wait does not fit, the call fails.
+- A search or a note has a result also without its model calls (query embedding, translation, reranking, note
+  embedding). So each of these calls gets one quick retry only, which ends inside 5 seconds; then the search answers
+  with what it has, and `retrieval` says `failed` for the stage. In a background `ask` they get all the attempts.
+- Any other status (for example `400`, `401`, `403`), an invalid answer and a refused egress check are final.
+- The egress check runs before each attempt, and each attempt is its own `model_call` row. So a call that worked in
+  the end can also have rows with an error.
+- A background job stays one job. It stops before the next attempt when it was cancelled.
+- `GET /v1/health` makes one attempt. Indexing (`ingest`, `index`) has the same rules with 3 attempts and longer waits
+  (5 and 10 seconds): a final failure is no longer sent again. No person waits for it, so each of its attempts has the
+  120 seconds of a call, as before.
+
+These numbers are fixed; there is no setting.
+
 ### Degraded searches and failed model calls (#136)
 
 A failed model stage degrades the search; `retrieval` (`embedding`, `translation`, `rerank`: `ok`, `failed`,

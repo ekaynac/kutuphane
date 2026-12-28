@@ -38,7 +38,8 @@ and fix:
   `KUTUPHANE_NOTE_WRITES_PER_DAY`. `429` `at most 3 open jobs per principal`: wait, or cancel one with `job_cancel`
   ([mcp.md](mcp.md#8-rate-limits-and-other-limits)).
 - `502` `model service unavailable or refused`: LLMDAP or the direct provider is down or refused, or the egress check
-  refused (`local_only` book on a `cloud` route or provider). Run `kutuphane explain <correlation-id>`.
+  refused (`local_only` book on a `cloud` route or provider). Core has already tried a short failure again
+  ([operations.md](operations.md#model-calls-that-are-tried-again)). Run `kutuphane explain <correlation-id>`.
 - `503` `answers are not available: this install has no model gateway (LLMDAP); search is full text only`:
   `POST /v1/ask` on the [light install](install.md#light-install). Use search and citations, or move to the full stack.
 - `500`: unexpected; see the server log.
@@ -111,8 +112,8 @@ configured: `null` (light install: `llmdap`, `chat`, and `embedding` and `rerank
 uses a direct OpenAI-compatible provider, which shows in `embedding`, `rerank` and `chat` only). When `db` is `false`, the
 others are `null`: model calls are recorded in the database, so none is made. Each model check is a real model call
 with a fixed input and no book content (purpose `health`), recorded in `model_call` (and in the LLMDAP audit when it
-went through LLMDAP); the chat check asks for one token. Call it at a low rate (for example once a minute), not per
-request.
+went through LLMDAP), and is never tried again; the chat check asks for one token. Call it at a low rate (for example
+once a minute), not per request.
 
 **`200`** when all are up, **`503`** when one is `false`.
 

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from kutuphane import authz, db
+from kutuphane import authz, db, llmdap
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -53,6 +53,12 @@ def _no_skillspector(monkeypatch):
     for name in ("KUTUPHANE_SKILLSPECTOR_BIN", "KUTUPHANE_SKILLSPECTOR_ALLOW_VERSION", "KUTUPHANE_SKILLSPECTOR_TIMEOUT",
                  "KUTUPHANE_SKILLSPECTOR_PROXY"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_wait(monkeypatch):
+    """A failed model call is tried again without a wait (#306); test_model_retry.py checks the waits."""
+    monkeypatch.setattr(llmdap, "WAIT_SECONDS", 0.0)
 
 
 @pytest.fixture

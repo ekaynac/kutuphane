@@ -166,8 +166,7 @@ def index(conn, embedder: llmdap.Routed, book: str, settings: Settings | None = 
                 except llmdap.PolicyRefused:
                     raise
                 except llmdap.EgressError as exc:
-                    log.warning("embedding %d passages failed after %d retries: %s", len(batch), settings.retries,
-                                exc)
+                    log.warning("embedding %d passages failed: %s", len(batch), exc)
                     result.failed += [{"path": r[3], "ordinal": r[4], "error": str(exc)} for r in batch]
                     in_a_row += 1
                     continue
@@ -196,17 +195,17 @@ def _reuse(conn, model: str, dims: int | None, rows: list) -> set[tuple[str, int
 
 
 def _embed(conn, embedder: llmdap.Routed, actor: Actor, book: str, batch: list, settings: Settings) -> list:
-    """One batch, retried with backoff. Every attempt is on record in `model_call`."""
+    """One batch, tried again with the backoff of `settings` (one attempt for each call, so the two retries do not
+    multiply), and only when the failure can pass. The wait is never shorter than the gateway asks; a gateway that
+    asks for more than the limit of a call ends the batch. Every attempt is on record in `model_call`."""
     for attempt in range(settings.retries + 1):
         try:
             return llmdap.embed(conn, embedder, actor, [embedded_text(r[5]) for r in batch], source_books=[book],
-                                purpose="index")
-        except llmdap.PolicyRefused:
-            raise
-        except llmdap.EgressError as exc:
-            if attempt == settings.retries:
+                                purpose="index", attempts=1)
+        except llmdap.Transient as exc:
+            delay = max(settings.backoff * 2 ** attempt, exc.after or 0.0)
+            if attempt == settings.retries or (exc.after or 0.0) > llmdap.TIMEOUT_SECONDS:
                 raise
-            delay = settings.backoff * 2 ** attempt
             log.warning("embedding call failed (%s); retry %d of %d in %.0f s", exc, attempt + 1, settings.retries,
                         delay)
             time.sleep(delay)

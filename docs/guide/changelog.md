@@ -8,6 +8,19 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+### Fixed: a busy model gateway no longer fails a question at once (#306)
+
+- Core now sends a model call again when the failure can pass: HTTP `429`, `502`, `503`, `504` or a lost connection. At
+  most 4 attempts with growing waits, `Retry-After` is followed, and all attempts share the limit of 120 seconds that a
+  call had before. Before this change, one short `429` failed an `ask`, or made a search worse.
+- A refusal (`400`, `401`, `403`, the egress check) is still final. A background job stays one job, and a cancel stops
+  it before the next attempt. A call that fails can take longer to give its error.
+- A search does not wait long: its optional model calls get one quick retry, which ends inside 5 seconds, and then it
+  answers without them, as before.
+- Indexing (`ingest`, `index`) already tried again; now it follows `Retry-After` and does not repeat a refusal.
+- No new setting, tool, route, error text or migration. See
+  [operations.md](operations.md#model-calls-that-are-tried-again).
+
 ### New: a demo package for the PoC showcase (#297)
 
 - `demo/` is a small Kütüphane with made-up company data for the internal PoC showcase. It shows each feature on a

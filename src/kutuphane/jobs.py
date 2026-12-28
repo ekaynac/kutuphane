@@ -8,9 +8,10 @@
   only while it is running and unexpired: an ended lease is never revived.
 - A running job whose lease ended becomes `failed: interrupted`. It never runs again (model cost), and its worker
   stores no answer.
-- A cancel stops a queued job at once; a running job checks it (and its lease) before the model call and before it
-  stores the answer. The answer's insert, a last check under the job-row lock and the success update are one
-  transaction, so a cancel or an expiry that commits before it wins and the answer is rolled back.
+- A cancel stops a queued job at once; a running job checks it (and its lease) before the model call, before a model
+  call is sent again (`llmdap.before_retry`) and before it stores the answer. The answer's insert, a last check under
+  the job-row lock and the success update are one transaction, so a cancel or an expiry that commits before it wins
+  and the answer is rolled back.
 - Status, result and cancel have the visibility of `answers.reopen`; anyone else gets "not found". The result is
   `answers.reopen` of the stored answer, so current rights decide it.
 - Finished jobs are deleted after `RETENTION`, with their idempotency keys; the answer and its audit stay.
@@ -24,7 +25,7 @@ import uuid
 
 from psycopg.types.json import Jsonb
 
-from . import answers, db, ids, search
+from . import answers, db, ids, llmdap, search
 from .gate import Actor, NotFound
 
 log = logging.getLogger(__name__)
@@ -207,7 +208,8 @@ def run(conn, dsn: str, job, ask, safe_error, lease_seconds: float = LEASE_SECON
     heartbeat.start()
     try:
         try:
-            ask(conn, actor, question, _scope(scope), check, commit)
+            with llmdap.before_retry(check):
+                ask(conn, actor, question, _scope(scope), check, commit)
             return  # succeeded: recorded with the answer
         except Cancelled:
             outcome = ("cancelled", None)
