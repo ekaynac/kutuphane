@@ -23,6 +23,10 @@ AI_NO_INPUT = {"search": "y", "ai_input": "n", "train": "n"}
 
 # folder -> manifest. `files`: extra source folders that join the file set (the kstd.yaml lands in `folder`).
 BOOKS = {
+    "tanitim": {
+        "issuer": OWNER_ISSUER, "license": "CC-BY-4.0", "holder": OWNER, "ai_use": AI_OPEN, "personal_data": "no",
+        "items": {},
+    },
     "sirket-el-kitabi": {
         "issuer": OWNER_ISSUER, "license": INTERNAL, "holder": OWNER, "ai_use": AI_OPEN, "personal_data": "no",
         "items": {},

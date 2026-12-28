@@ -1,0 +1,26 @@
+standard: kstd/0.3
+issuer: "Örnek Lojistik A.Ş. <kurumsal@ornek-lojistik.example>"
+issued: 2026-12-01
+rights:
+  license: CC-BY-4.0
+  holder: "Örnek Lojistik A.Ş."
+  ai_use: {search: y, ai_input: y, train: n}
+  personal_data: no
+notices:
+  - "Kurgusal örnek veri: Örnek Lojistik A.Ş."
+items:
+  - path: "hakkimizda.md"
+    digest: sha256:8ab1470032e3f9b602e61557cb3baa56acfb2bb36ddf2ee0f8ca75060ac0970b
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "hizmetler.md"
+    digest: sha256:c567f98a1b0ff1c8c1acd206064bb175890fee3ffa4dfca7d38b0a88066c4c4f
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"
+  - path: "iletisim-ve-ziyaret.md"
+    digest: sha256:9c83ee3a958f57feb688509214ce0280b2b0b8a40a2206cddeca52ec597d7036
+    origin: human
+    valid_from: 2026-01-01
+    confirmed_by: "user:demo.kurator"

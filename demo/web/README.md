@@ -91,7 +91,8 @@ does not stop the package story.
 
 ## Change the text
 
-- The sample questions are in `static/sorular.json`. Keep them in line with the sample books.
+- The sample questions are in `static/sorular.json`. Keep them in line with the sample books, and with
+  `SAMPLE_QUESTIONS` in `deploy/demo_ci/e2e.py` (the file with the answer to each question).
 - The text of each screen is in `static/js/screens/`. The Turkish names of Core values are in `static/js/labels.js`.
 
 ## Local check
