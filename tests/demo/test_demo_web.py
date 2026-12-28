@@ -48,6 +48,7 @@ class Stack:
                     # the asks of the shared tests stay "running": only the tests of the slots set these two
                     "MODEL_CONCURRENCY": "100", "ASK_JOBS": "100", "JOB_CHECK_SECONDS": "3600",
                     "QUEUE_SIZE": "0",  # nobody waits, so a taken slot shows as a 429 at once; the queue has its tests
+                    "LOST_CALL_SECONDS": "0",  # else each new web server holds the places of searches at its start
                     **env}
         self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=settings, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 10
@@ -485,6 +486,29 @@ def test_a_call_that_core_still_works_on_keeps_its_slot_after_the_timeout(fresh,
     time.sleep(1.2)  # Core answers, and the place is free: once, not twice
     assert sira(web) == {"running": 0, "waiting": 0}
     assert [web.get(f"api/k/misafir/v1/search?q={i}")[0] for i in range(2)] == [200, 200]
+
+
+def test_a_lost_call_and_a_new_server_keep_the_place_for_a_while(fresh):  # Core may still use the model
+    web = fresh(MODEL_CONCURRENCY="2", LOST_CALL_SECONDS="1")
+    assert sira(web) == {"running": 2, "waiting": 0}  # for the searches that the last web server left in Core
+    assert web.get("api/k/ayse/v1/search?q=early")[0] == 429 and web.core.calls == []
+    time.sleep(1.1)
+    assert sira(web)["running"] == 0
+    web.core.search_drops = 1
+    assert web.get("api/k/ayse/v1/search?q=lost")[0] == 502
+    assert sira(web)["running"] == 1
+    time.sleep(1.1)
+    assert sira(web)["running"] == 0 and web.get("api/k/ayse/v1/search?q=after")[0] == 200
+
+
+def test_a_search_waits_for_the_place_of_a_lost_call_and_gets_no_error(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", LOST_CALL_SECONDS="0.8", QUEUE_SIZE="8")
+    assert together([lambda q=q: web.get(f"api/k/ayse/v1/search?q={q}")[0] for q in "ab"]) == [200, 200]
+
+
+def test_a_core_that_is_down_holds_no_place(fresh):  # no connection, so Core has no call
+    web = fresh(MODEL_CONCURRENCY="1", CORE_URL="http://127.0.0.1:9")
+    assert web.get("api/k/ayse/v1/search?q=a")[0] == 502 and sira(web)["running"] == 0
 
 
 def test_a_running_ask_job_keeps_its_slot_until_it_ends(fresh):

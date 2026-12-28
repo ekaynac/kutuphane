@@ -39,6 +39,7 @@ class FakeCore:
         self.healthy = True
         self.feed = True
         self.search_delay = 0.0  # seconds that GET /v1/search and POST /v1/notes take, to hold a slot of the web server
+        self.search_drops = 0  # the next searches whose connection closes without a reply
         self.at_once = self.most_at_once = 0  # searches and notes at the same time: now, and the most so far
         self.counting = threading.Lock()
         self.job_state = "running"  # the status of every ask job
@@ -94,6 +95,10 @@ class FakeCore:
                 if self.path.startswith("/v1/whoami"):
                     return self.reply(200, {"principal": f"user:{token[4:]}"})  # never echo the token
                 if self.path.startswith("/v1/search"):
+                    if core.search_drops:
+                        core.search_drops -= 1
+                        self.close_connection = True
+                        return None
                     self.use_model()
                     return self.reply(200, {"results": []})
                 if self.path.startswith("/v1/books"):

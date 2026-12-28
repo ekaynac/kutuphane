@@ -48,6 +48,10 @@ MAX_UPSTREAM = 4 * 1024 * 1024  # a Core response that we pass on
 MAX_QUERY = 4096
 CORE_TIMEOUT = float(os.environ.get("CORE_TIMEOUT", "30"))  # seconds; long answers use a background job
 CORE_END_SECONDS = 600          # a search or a note that ran into CORE_TIMEOUT has ended in Core by then
+# Core can still use the model for a search or a note that we lost: the connection broke, or this server started again.
+# The place stays taken this long. The retries of Core take at most 10 s of a search; QUEUE_SECONDS is longer, so
+# visitors wait and get no error.
+LOST_CALL_SECONDS = float(os.environ.get("LOST_CALL_SECONDS", "20"))
 ASK_PER_MINUTE = int(os.environ.get("ASK_PER_MINUTE", "20"))  # model calls per minute: search and ask together
 # The bridge allows this subject 2 model calls at the same time (#306). Core runs 1 ask job at a time
 # (KUTUPHANE_JOB_WORKERS), and the stages of a job, a search or a note run one after the other. So 1 more call fits.
@@ -460,6 +464,10 @@ class CoreError(Exception):
     pass
 
 
+class CoreLost(CoreError):
+    """The request went out, and the connection ended without a reply. Core may still work on it."""
+
+
 class CoreSlow(CoreError):
     """No reply in CORE_TIMEOUT, but Core still works on the request. `call` is done when Core answers."""
 
@@ -478,6 +486,10 @@ def core_call(method: str, path: str, token: str | None = None, body: bytes | No
         send.setdefault("Content-Type", "application/json")
     conn = http.client.HTTPConnection(CORE.hostname, CORE.port or 80, timeout=timeout)
     try:
+        conn.connect()
+    except OSError as exc:
+        raise CoreError(type(exc).__name__) from exc
+    try:
         conn.request(method, path, body=body, headers=send)
         resp = conn.getresponse()
         data = resp.read(MAX_UPSTREAM + 1)
@@ -485,9 +497,30 @@ def core_call(method: str, path: str, token: str | None = None, body: bytes | No
             raise CoreError("response too large")
         return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
     except (OSError, http.client.HTTPException) as exc:
-        raise CoreError(type(exc).__name__) from exc
+        raise CoreLost(type(exc).__name__) from exc
     finally:
         conn.close()
+
+
+def free_call_slot(error: BaseException | None) -> None:
+    """Give back the place of a search or a note that ended with `error`, when Core no longer uses the model for it."""
+    if isinstance(error, CoreSlow):
+        error.call.add_done_callback(lambda call: free_call_slot(call.exception()))  # at once when it is done already
+    elif isinstance(error, CoreLost):
+        free_call_slot_later()
+    else:
+        CALL_SLOTS.release()
+
+
+def free_call_slot_later() -> None:
+    timer = threading.Timer(LOST_CALL_SECONDS, CALL_SLOTS.release)
+    timer.daemon = True
+    timer.start()
+
+
+def hold_call_slots_of_the_last_server() -> None:
+    while CALL_SLOTS.take_now():
+        free_call_slot_later()
 
 
 def watched_core_call(method: str, path: str, token: str, body: bytes | None) -> tuple[int, dict, bytes]:
@@ -1017,9 +1050,9 @@ class Handler(BaseHTTPRequestHandler):
                 reply = self.ask_core(call, method, persona, path, query, body)
             except CoreError as exc:
                 log.warning("core call failed: %s %s: %s", method, path, exc)
-                if isinstance(exc, CoreSlow):
-                    exc.call.add_done_callback(lambda _: slots.release())  # at once when Core answered just now
-                    held = True
+                if slots is CALL_SLOTS:
+                    free_call_slot(exc)
+                    held = True  # by free_call_slot, until Core no longer uses the model
                 elif slots is ASK_SLOTS:
                     held = HELD_JOBS.hold_lost(persona, body)  # Core may have taken the job
                 self.fail(502, "the library core did not answer")
@@ -1145,6 +1178,8 @@ class Server(ThreadingHTTPServer):
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     HELD_JOBS.start()  # before the port opens: the first model call should find the open jobs held
+    if LOST_CALL_SECONDS > 0:
+        hold_call_slots_of_the_last_server()
     server = Server(("0.0.0.0", PORT), Handler)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     log.info("serving %s on port %d, core at %s", BASE, PORT, CORE.geturl())
