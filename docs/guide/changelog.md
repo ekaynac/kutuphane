@@ -8,6 +8,10 @@ For the terms, read [concepts.md](concepts.md).
 
 ## Unreleased
 
+## v1.2.1 (2026-12-28)
+
+A patch release for v1.2.0: images `ghcr.io/ekaynac/kutuphane:v1.2.1` and `ghcr.io/ekaynac/kutuphane-models:v1.2.1`. It sends a model call again when the model gateway is busy for a moment. It has no migration, no new setting, no change to the compose files or to `deploy/nginx.conf`, and no breaking change: no tool, route, result key or error text changes. A call that fails can take longer before its error, inside the 120 seconds that a call had before. Upgrade as [install.md](install.md#upgrade) shows. A rollback to v1.2.0 needs no step other than the tag.
+
 ### Fixed: a busy model gateway no longer fails a question at once (#306)
 
 - Core now sends a model call again when the failure can pass: HTTP `429`, `502`, `503`, `504` or a lost connection. At
