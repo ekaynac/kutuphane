@@ -91,27 +91,44 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class _Request(urllib.request.Request):
-    """A request that another thread can stop: `abort` ends its connection, so a read that waits returns at once."""
-    sock: socket.socket | None = None
+    """A request that another thread can stop: `abort` ends its connection, so a TLS handshake, a write or a read that
+    waits returns at once. `link` is a second handle of the TCP connection: TLS takes over the first one."""
+    link: socket.socket | None = None
     aborted = False
+
+    def opened(self, sock: socket.socket) -> None:
+        if self.link is None:
+            self.link = sock.dup()
+            if self.aborted:  # the time ended during the connect
+                self.abort()
 
     def abort(self) -> None:
         self.aborted = True
-        if self.sock is not None:
+        if self.link is not None:
             with contextlib.suppress(OSError):  # the connection has ended already
-                self.sock.shutdown(socket.SHUT_RDWR)
+                self.link.shutdown(socket.SHUT_RDWR)
+
+    def close(self) -> None:
+        if self.link is not None:
+            self.link.close()
 
 
 class _Abortable:
-    """For a urllib handler: each connection gives its socket to its `_Request`."""
+    """For a urllib handler: a connection tells its `_Request` as soon as its TCP socket is open."""
 
     def do_open(self, http_class, req, **kw):
         class Connection(http_class):
-            def connect(self):
-                super().connect()
-                req.sock = self.sock
-                if getattr(req, "aborted", False):  # the time ended during the connect: `abort` saw no socket
-                    raise TimeoutError("the connection did not open in time")
+            _socket = None
+
+            @property
+            def sock(self):
+                return self._socket
+
+            @sock.setter
+            def sock(self, value):
+                self._socket = value
+                if value is not None:
+                    req.opened(value)
         return super().do_open(Connection, req, **kw)
 
 
@@ -323,9 +340,13 @@ class _Exchange:
                 self.body = resp.read()
         except Exception as exc:  # raised again in the thread of the caller
             self.error = exc
+        finally:
+            self.request.close()
 
     def finish(self, deadline: float) -> bytes:
-        left = max(deadline - time.monotonic(), 0.001)  # 0 would mean a non-blocking socket
+        left = deadline - time.monotonic()
+        if left <= 0:  # for example the egress check was slow: nothing is sent
+            raise TimeoutError("no time left for the call")
         thread = threading.Thread(target=self._run, args=(left,), name="model-call", daemon=True)
         thread.start()
         thread.join(left)

@@ -215,6 +215,32 @@ def test_a_connection_that_opens_after_the_limit_is_closed(conn, scripted, monke
     assert scripted.requests == 0 and not [t for t in threading.enumerate() if t.name == "model-call"]
 
 
+def test_a_tls_handshake_does_not_pass_the_limit(conn, monkeypatch):
+    monkeypatch.setattr(llmdap, "TIMEOUT_SECONDS", 1.0)
+    real = socket.create_connection
+
+    def slow_connect(*args, **kw):                      # the handshake starts at 0.6 s and has its own 1 s
+        time.sleep(0.6)
+        return real(*args, **kw)
+    monkeypatch.setattr(socket, "create_connection", slow_connect)
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # it accepts the connection and never answers
+        started = time.monotonic()
+        with pytest.raises(llmdap.EgressError, match="TimeoutError"):
+            chat(conn, llmdap.Bridge(f"https://127.0.0.1:{silent.getsockname()[1]}", "local", "k", "local"))
+        assert time.monotonic() - started < 1.3
+        time.sleep(0.2)
+        assert not [t for t in threading.enumerate() if t.name == "model-call"]
+
+
+def test_nothing_is_sent_when_the_time_is_over(conn, scripted, clock, monkeypatch):
+    def slow_check(*args):
+        clock.now += 200
+    monkeypatch.setattr(llmdap, "_check_egress", slow_check)
+    with pytest.raises(llmdap.EgressError, match="TimeoutError"):
+        chat(conn, scripted.bridge())
+    assert scripted.requests == 0
+
+
 @pytest.mark.parametrize("steps,requests,waits", [
     ([401], 1, []), ([429], 2, [5.0]), ([(429, {"Retry-After": "30"})], 2, [30.0]), ([503] * 9, 3, [5.0, 10.0]),
     ([(429, {"Retry-After": "3600"})], 1, [])])
