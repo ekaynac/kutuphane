@@ -149,11 +149,15 @@ def guest_isolation() -> None:
     ok("guest: search in the staff book gives nothing",
        (status in (403, 404) or (status == 200 and not body["results"])) and not leaks(body, "sirket-el-kitabi"),
        (status, body))
-    for path in ("feed", "feed?book=sirket-el-kitabi"):
-        status, raw = call("GET", guest + path)
-        ok(f"guest: {path} shows no staff book", status != 0 and not leaks(raw.decode("utf-8", "replace"), path), raw[:300])
+    status, raw = call("GET", f"{guest}feed")
+    text = raw.decode("utf-8", "replace")
+    ok("guest: the feed has the public book only", status == 200 and GUEST_BOOK in text and not leaks(text), (status, text[:300]))
+    status, raw = call("GET", f"{guest}feed?book=sirket-el-kitabi")
+    text = raw.decode("utf-8", "replace")
+    ok("guest: the feed of the staff book gives nothing", (status in (403, 404) or (status == 200 and "<entry" not in text))
+       and not leaks(text, "sirket-el-kitabi"), (status, text[:300]))
     status, body = jcall("GET", f"{guest}notes?book=ajan-defteri&sets=current&sets=open")
-    ok("guest: no notes of the agent journal", (status in (403, 404) or not body.get("items"))
+    ok("guest: no notes of the agent journal", (status in (403, 404) or (status == 200 and not body["items"]))
        and not leaks(body, "ajan-defteri"), (status, body))
 
     # answers: the own one of the guest, and the one of Ayşe by its ids
@@ -165,12 +169,14 @@ def guest_isolation() -> None:
         status, body = jcall("GET", guest + path)
         ok(f"guest: {path.replace(theirs['id'], '<id>').replace(theirs['job_id'], '<id>')} of ayse is not found",
            status in (403, 404) and not leaks(body), (status, body))
-    status, own = settle("misafir", {"question": SUPPLIER_QUESTION})
-    ok("guest: the answer to the supplier question has public sources only", status == 200 and not leaks(own)
-       and all(e["citation"].startswith(f"{GUEST_BOOK}@") for e in own.get("evidence") or []), (status, own))
+    status, own = settle("misafir", {"question": SUPPLIER_QUESTION})   # a failed job has no `evidence` and stops here
+    ok("guest: the answer to the supplier question has public sources only",
+       status == 200 and own["status"] in ("answered", "not_in_library") and not leaks(own)
+       and all(e["citation"].startswith(f"{GUEST_BOOK}@") for e in own["evidence"]), (status, own))
     status, own = settle("misafir", {"question": SUPPLIER_QUESTION, "book": ["sirket-el-kitabi"]})
-    ok("guest: an ask in the staff book gives nothing", not leaks(own, "sirket-el-kitabi")
-       and not (isinstance(own, dict) and own.get("evidence")), (status, own))
+    ok("guest: an ask in the staff book gives nothing",
+       (status in (403, 404) or (status == 200 and own["status"] == "not_in_library" and not own["evidence"]))
+       and not leaks(own, "sirket-el-kitabi"), (status, own))
 
     # the record screens show book names to every visitor, and never the text of a document
     for path in ("api/durum", "api/kayit/model-calls?limit=200", "api/kayit/silmeler", "api/hikaye/paket"):
