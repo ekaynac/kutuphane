@@ -24,6 +24,7 @@ import math
 import os
 import random
 import socket
+import ssl
 import threading
 import time
 import uuid
@@ -55,6 +56,8 @@ ATTEMPTS = 4               # at most, the first one included
 REFUSED_ATTEMPTS = 2       # nobody listens: the gateway is down, not busy. One more try covers a quick restart
 WAIT_SECONDS = 1.0         # before the second attempt; doubled for each further one, plus or minus a quarter
 TRANSIENT_STATUS = frozenset({429, 502, 503, 504})
+# refused, lost, cut off; not every ssl.SSLError: a bad certificate is final
+TRANSIENT_ERRORS = (ConnectionError, TimeoutError, http.client.IncompleteRead, ssl.SSLEOFError)
 CHAT_PATH = "/v1/chat/completions"  # openai schema on the bridge route
 EMBED_PATH = "/v1/embeddings"       # openai schema on an LLMDAP `surface: "embeddings"` route
 RERANK_PATH = "/v1/rerank"  # Jina/Cohere-style: an LLMDAP `surface: "rerank"` route (#236) or a direct endpoint
@@ -402,7 +405,7 @@ def _attempt(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model
         error = NOT_SENT_UNREACHABLE if isinstance(reason, ConnectionRefusedError) and status is None \
             else f"uncertain:{type(exc).__name__}"
         _record(conn, actor, bridge, call_id, model, source_books, status, derived, error)
-        if isinstance(reason, (ConnectionError, TimeoutError, http.client.IncompleteRead)):  # refused, lost, cut off
+        if isinstance(reason, TRANSIENT_ERRORS):
             raise Transient(f"{bridge.label} unreachable or invalid answer: {type(exc).__name__}",
                             refused=error == NOT_SENT_UNREACHABLE) from None
         raise EgressError(f"{bridge.label} unreachable or invalid answer: {type(exc).__name__}") from None

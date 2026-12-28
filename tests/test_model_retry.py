@@ -1,6 +1,7 @@
 """#306: a model call that fails for a moment is sent again a few times, inside one time limit; a refusal is final."""
 import json
 import socket
+import ssl
 import threading
 import time
 import types
@@ -255,8 +256,22 @@ def test_indexing_follows_the_same_rules(conn, scripted, monkeypatch, steps, req
     assert (scripted.requests, slept) == (requests, waits), err.value
 
 
-@pytest.mark.parametrize("error", [TimeoutError("early"), urllib.error.URLError(TimeoutError("early"))])
-def test_a_timeout_with_time_left_is_sent_again(conn, scripted, clock, monkeypatch, error):
+def test_a_bad_certificate_is_final(conn, scripted, clock, monkeypatch):
+    calls = []
+
+    def open_(request, timeout):
+        calls.append(timeout)
+        raise urllib.error.URLError(ssl.SSLCertVerificationError("bad certificate"))
+    monkeypatch.setattr(llmdap, "_OPENER", types.SimpleNamespace(open=open_))
+    with pytest.raises(llmdap.EgressError, match="unreachable"):
+        chat(conn, scripted.bridge())
+    assert len(calls) == 1 and clock.waits == []
+
+
+@pytest.mark.parametrize("error", [
+    TimeoutError("early"), urllib.error.URLError(TimeoutError("early")),
+    ssl.SSLEOFError("cut off"), urllib.error.URLError(ssl.SSLEOFError("cut off"))])
+def test_a_network_error_with_time_left_is_sent_again(conn, scripted, clock, monkeypatch, error):
     real, calls = llmdap._OPENER, []
 
     def open_(request, timeout):
