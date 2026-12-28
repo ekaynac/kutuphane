@@ -58,8 +58,9 @@ which they came. When the queue is full or the wait ends, the answer is `429` wi
 call. At most `ASK_JOBS` `ask` jobs are open; the next `ask` waits in the same queue.
 
 A search or a note keeps its place until Core answers. It has `MODEL_CALL_SECONDS`, the longest time that Core can use
-the model for it, so an error shows only when Core has stopped to try. When the connection breaks before the reply, the
-place stays taken until that time has passed.
+the model for it, so an error shows only when Core has stopped to try. One exception: when the connection to Core itself
+breaks before the reply (Core stopped, or the nightly reset), nobody can bring the answer any more, so the visitor gets
+a `502` at once. The place then stays taken for `MODEL_CALL_SECONDS` more, because Core can still use the model.
 
 A new server can not know if the last one left a search in Core. So it lets no search or note through for its first
 `START_HOLD_SECONDS`, about 4 minutes (decision of Enes, 2026-12-28: never more calls than the bridge allows). Searches

@@ -479,15 +479,16 @@ def test_a_slow_search_or_note_gets_its_answer_while_core_works(fresh):  # an er
 
 
 def test_a_lost_call_keeps_its_place_as_long_as_core_can_work_on_it(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", MODEL_CALL_SECONDS="1")
-    web.core.search_drops = 1
+    web = fresh(MODEL_CONCURRENCY="1", MODEL_CALL_SECONDS="1", QUEUE_SIZE="8")
+    web.core.search_drops, web.core.search_delay = 1, 0.9  # the connection breaks, and the model works on
+    lost_at = time.monotonic()
     assert web.get("api/k/ayse/v1/search?q=lost")[0] == 502
-    assert web.get("api/k/ayse/v1/search?q=early")[0] == 429 and sira(web)["running"] == 1
+    assert sira(web) == {"running": 1, "waiting": 0}
+    assert web.get("api/k/ayse/v1/search?q=after")[0] == 200  # it waited for the place
+    assert time.monotonic() - lost_at >= 1.8 and web.core.most_at_once == 1  # never both at the model
+    web.core.search_delay = 1.3  # no reply in time: the place stays taken from then on, and comes back once
+    assert web.get("api/k/ayse/v1/search?q=too-slow")[0] == 502 and sira(web)["running"] == 1
     time.sleep(1.1)
-    assert sira(web)["running"] == 0 and web.get("api/k/ayse/v1/search?q=after")[0] == 200
-    web.core.search_delay = 1.3  # past the longest time: the place is free with the error, and only once
-    assert web.get("api/k/ayse/v1/search?q=too-slow")[0] == 502
-    time.sleep(0.1)
     assert sira(web) == {"running": 0, "waiting": 0}
 
 

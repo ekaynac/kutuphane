@@ -39,7 +39,7 @@ class FakeCore:
         self.healthy = True
         self.feed = True
         self.search_delay = 0.0  # seconds that GET /v1/search and POST /v1/notes take, to hold a slot of the web server
-        self.search_drops = 0  # the next searches whose connection closes without a reply
+        self.search_drops = 0  # the next searches whose connection closes while the model works on them
         self.at_once = self.most_at_once = 0  # searches and notes at the same time: now, and the most so far
         self.counting = threading.Lock()
         self.job_state = "running"  # the status of every ask job
@@ -97,6 +97,7 @@ class FakeCore:
                 if self.path.startswith("/v1/search"):
                     if core.search_drops:
                         core.search_drops -= 1
+                        threading.Thread(target=self.use_model, daemon=True).start()
                         self.close_connection = True
                         return None
                     self.use_model()

@@ -496,7 +496,7 @@ def core_call(method: str, path: str, token: str | None = None, body: bytes | No
 
 
 def free_call_slot_in(seconds: float) -> None:
-    timer = threading.Timer(max(seconds, 0), CALL_SLOTS.release)
+    timer = threading.Timer(seconds, CALL_SLOTS.release)
     timer.daemon = True
     timer.start()
 
@@ -1010,7 +1010,7 @@ class Handler(BaseHTTPRequestHandler):
         slots = SLOTS_OF.get((method, path))
         if slots is not None and not self.take_model_slot(slots):
             return
-        held, started = False, time.monotonic()
+        held = False
         try:
             try:
                 reply = self.ask_core(method, persona, path, query, body,
@@ -1018,7 +1018,7 @@ class Handler(BaseHTTPRequestHandler):
             except CoreError as exc:
                 log.warning("core call failed: %s %s: %s", method, path, exc)
                 if slots is CALL_SLOTS and isinstance(exc, CoreLost):  # Core may still use the model for it
-                    free_call_slot_in(started + MODEL_CALL_SECONDS - time.monotonic())
+                    free_call_slot_in(MODEL_CALL_SECONDS)
                     held = True
                 elif slots is ASK_SLOTS:
                     held = HELD_JOBS.hold_lost(persona, body)  # Core may have taken the job
