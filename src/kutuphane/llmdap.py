@@ -246,7 +246,7 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
           purpose: str, attempts: int = ATTEMPTS) -> dict:
     """One governed call: at most `attempts` attempts (`_attempt`) in TIMEOUT_SECONDS. Only a failure that can pass is
     tried again. The wait grows and is never shorter than the gateway asks; a wait that does not fit in the time left
-    ends the call. An attempt that ran into our own timeout has used all the time, so it is the last one."""
+    ends the call. An attempt that ran into that limit is the last one."""
     if purpose not in PURPOSES:
         raise ValueError(f"LLMDAP purpose must be one of {', '.join(PURPOSES)}")
     deadline = time.monotonic() + TIMEOUT_SECONDS
@@ -254,8 +254,9 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
     while True:
         try:
             return _attempt(conn, bridge, actor, path, body, model=model, source_books=source_books, purpose=purpose,
-                            timeout=max(deadline - time.monotonic(), 1.0))
+                            deadline=deadline)
         except _Transient as exc:
+            failure = exc
             wait = max(WAIT_SECONDS * 2 ** (attempt - 1) * random.uniform(0.75, 1.25), exc.after or 0.0)
             limit = min(attempts, REFUSED_ATTEMPTS) if exc.refused else attempts
             if attempt >= limit or time.monotonic() + wait >= deadline:
@@ -264,11 +265,36 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
         time.sleep(wait)
         if (check := _before_retry.get()) is not None:
             check()
+        if time.monotonic() >= deadline:  # the wait or the check took longer than planned
+            raise failure
         attempt += 1
 
 
+def _left(deadline: float) -> float:
+    """The seconds until the deadline as a socket timeout: never 0 (that would mean non-blocking) or less."""
+    return max(deadline - time.monotonic(), 0.001)
+
+
+def _read(resp, deadline: float) -> bytes:
+    """The whole body before the deadline. A socket timeout is for one read only, so a body that comes slowly could
+    take for ever; each read here gets the time that is left. `urllib` gives no public way to the socket."""
+    parts = []
+    while True:
+        if resp.fp is not None:
+            resp.fp.raw._sock.settimeout(_left(deadline))
+        part = resp.read1(65536)
+        if not part:
+            break
+        parts.append(part)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the answer did not end in time")
+    if resp.length:  # `read1` does not say that the body was cut off
+        raise http.client.IncompleteRead(b"", resp.length)
+    return b"".join(parts)
+
+
 def _attempt(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: str, source_books: list[str],
-             purpose: str, timeout: float) -> dict:
+             purpose: str, deadline: float) -> dict:
     """Our egress check, then the bridge; every attempt lands in `model_call`. The call id starts with the caller's
     correlation id when there is one (#156), so the shared LLMDAP chain holds it too."""
     call_id = ".".join(filter(None, (actor.caller_correlation_id, actor.correlation_id, uuid.uuid4().hex[:12])))
@@ -286,9 +312,9 @@ def _attempt(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model
                                      data=json.dumps(body).encode(), headers=headers, method="POST")
     status = derived = None
     try:
-        with _OPENER.open(request, timeout=timeout) as resp:
+        with _OPENER.open(request, timeout=_left(deadline)) as resp:
             status, derived = resp.status, None if direct else resp.headers.get("x-llmdap-correlation-id-derived")
-            payload = json.loads(resp.read())
+            payload = json.loads(_read(resp, deadline))
     except urllib.error.HTTPError as exc:
         derived = exc.headers.get("x-llmdap-correlation-id-derived") if exc.headers and not direct else None
         _record(conn, actor, bridge, call_id, model, source_books, exc.code, derived, f"http {exc.code}")
@@ -303,7 +329,7 @@ def _attempt(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model
             else f"uncertain:{type(exc).__name__}"
         _record(conn, actor, bridge, call_id, model, source_books, status, derived, error)
         message = f"{bridge.label} unreachable or invalid answer: {type(exc).__name__}"
-        if isinstance(reason, (ConnectionError, http.client.IncompleteRead)):  # refused, reset or cut off
+        if isinstance(reason, (ConnectionError, TimeoutError, http.client.IncompleteRead)):  # refused, lost, cut off
             raise _Transient(message, refused=error == NOT_SENT_UNREACHABLE) from None
         raise EgressError(message) from None
     _record(conn, actor, bridge, call_id, model, source_books, status, derived, None)

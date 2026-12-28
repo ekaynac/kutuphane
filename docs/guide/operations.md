@@ -1433,13 +1433,14 @@ in the `llmdap-audit` volume. Logs (full stack, [install.md](install.md#full-sta
 
 ### Model calls that are tried again
 
-Core sends a model call again when the failure can pass: HTTP `429`, `502`, `503` or `504`, or a connection that was
-lost (#306). This is for answers, query translation, search embeddings, reranking and note embeddings, through LLMDAP
+Core sends a model call again when the failure can pass: HTTP `429`, `502`, `503` or `504`, a connection that was
+lost, or a network timeout that came early (#306). This is for answers, query translation, search embeddings, reranking and note embeddings, through LLMDAP
 or a direct provider.
 
 - At most 4 attempts, with waits of about 1, 2 and 4 seconds. Core waits longer when the gateway asks for it
   (`Retry-After`). When the connection is refused (the gateway is down), there are 2 attempts.
-- All attempts and waits of one call share the limit of 120 seconds. When the next wait does not fit, the call fails.
+- All attempts and waits of one call share one limit of 120 seconds, also when the answer comes slowly. When the next
+  wait does not fit, the call fails.
 - Any other status (for example `400`, `401`, `403`), an invalid answer and a refused egress check are final.
 - The egress check runs before each attempt, and each attempt is its own `model_call` row. So a call that worked in
   the end can also have rows with an error.

@@ -1,7 +1,9 @@
 """#306: a model call that fails for a moment is sent again a few times, inside one time limit; a refusal is final."""
 import json
 import threading
+import time
 import types
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +18,8 @@ from test_server import U, app_env, fake, keys, verifier  # noqa: F401
 
 class ScriptedBridge:
     """Answers each request with the next step of `steps`, and with 200 when none is left. A step is an HTTP status,
-    (status, headers), "drop" (no answer) or "cut" (the body stops in the middle)."""
+    (status, headers), "drop" (no answer), "cut" (the body stops in the middle), "slow" (a byte each 0.2 s) or
+    "stall" (some bytes, then silence)."""
 
     def __init__(self):
         self.steps, self.requests, self.on_request = [], 0, None
@@ -35,15 +38,24 @@ class ScriptedBridge:
                 if step == "drop":
                     self.close_connection = True
                     return
-                status, headers = step if isinstance(step, tuple) else (200 if step == "cut" else step, {})
+                status, headers = step if isinstance(step, tuple) else (200 if isinstance(step, str) else step, {})
                 body = json.dumps({"choices": [{"message": {"role": "assistant", "content": REPLY}}]}).encode()
                 self.send_response(status)
                 for name, value in headers.items():
                     self.send_header(name, value)
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body[:10] if step == "cut" else body)
                 self.close_connection = True
+                if step in ("slow", "stall"):
+                    try:
+                        for byte in body[:4 if step == "stall" else 15]:
+                            self.wfile.write(bytes([byte]))
+                            time.sleep(0.2)
+                        time.sleep(2 if step == "stall" else 0)
+                    except OSError:
+                        pass                            # the client left
+                    return
+                self.wfile.write(body[:10] if step == "cut" else body)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -160,6 +172,47 @@ def test_our_own_timeout_is_the_last_attempt(conn, scripted, monkeypatch):
             chat(conn, scripted.bridge())
     finally:
         release.set()
+    assert scripted.requests == 1
+
+
+def test_an_answer_that_comes_slowly_does_not_pass_the_limit(conn, scripted, monkeypatch):
+    monkeypatch.setattr(llmdap, "TIMEOUT_SECONDS", 1.0)
+    scripted.steps = ["slow"]                           # one byte each 0.2 s: no single read runs into a timeout
+    started = time.monotonic()
+    with pytest.raises(llmdap.EgressError, match="unreachable or invalid answer: TimeoutError"):
+        chat(conn, scripted.bridge())
+    assert time.monotonic() - started < 2 and scripted.requests == 1
+
+
+def test_a_silence_in_the_middle_of_the_answer_does_not_pass_the_limit(conn, scripted, monkeypatch):
+    monkeypatch.setattr(llmdap, "TIMEOUT_SECONDS", 1.0)
+    scripted.steps = ["stall"]                          # bytes for 0.8 s, then nothing: the last read gets 0.2 s only
+    started = time.monotonic()
+    with pytest.raises(llmdap.EgressError, match="unreachable or invalid answer: TimeoutError"):
+        chat(conn, scripted.bridge())
+    assert time.monotonic() - started < 1.5 and scripted.requests == 1
+
+
+@pytest.mark.parametrize("error", [TimeoutError("early"), urllib.error.URLError(TimeoutError("early"))])
+def test_a_timeout_with_time_left_is_sent_again(conn, scripted, clock, monkeypatch, error):
+    real, calls = llmdap._OPENER, []
+
+    def open_(request, timeout):
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise error
+        return real.open(request, timeout=timeout)
+    monkeypatch.setattr(llmdap, "_OPENER", types.SimpleNamespace(open=open_))
+    chat(conn, scripted.bridge())
+    assert len(calls) == 2 and calls[0] == 120 and 118 < calls[1] < 120    # the second attempt gets what is left
+
+
+def test_no_attempt_starts_after_the_limit(conn, scripted, clock):
+    def slow_check():
+        clock.now += 200
+    scripted.steps = [429] * 9
+    with llmdap.before_retry(slow_check), pytest.raises(llmdap.EgressError, match="429"):
+        chat(conn, scripted.bridge())
     assert scripted.requests == 1
 
 
