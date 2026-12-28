@@ -114,9 +114,12 @@ class _Request(urllib.request.Request):
 
 
 class _Abortable:
-    """For a urllib handler: a connection tells its `_Request` as soon as its TCP socket is open."""
+    """For a urllib handler: a connection tells its `_Request` as soon as its TCP socket is open. Another request
+    (deploy/llmdap_contract.py) goes through as it is."""
 
     def do_open(self, http_class, req, **kw):
+        if not isinstance(req, _Request):
+            return super().do_open(http_class, req, **kw)
         class Connection(http_class):
             _socket = None
 
@@ -346,14 +349,14 @@ class _Exchange:
     def finish(self, deadline: float) -> bytes:
         left = deadline - time.monotonic()
         if left <= 0:  # for example the egress check was slow: nothing is sent
-            raise TimeoutError("no time left for the call")
+            raise TimeoutError
         thread = threading.Thread(target=self._run, args=(left,), name="model-call", daemon=True)
         thread.start()
         thread.join(left)
         if thread.is_alive():
             self.head = (self.status, self.headers)  # before the abort: it makes a half answer look complete
             self.request.abort()
-            raise TimeoutError("the answer did not end in time")
+            raise TimeoutError
         self.head = (self.status, self.headers)
         if self.error is not None:
             raise self.error
@@ -388,10 +391,10 @@ def _attempt(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model
     except urllib.error.HTTPError as exc:
         derived = exc.headers.get("x-llmdap-correlation-id-derived") if exc.headers and not direct else None
         _record(conn, actor, bridge, call_id, model, source_books, exc.code, derived, f"http {exc.code}")
-        message = f"{bridge.label} refused the call (HTTP {exc.code})"
         if exc.code in TRANSIENT_STATUS:
-            raise Transient(message, after=_retry_after(exc.headers)) from None
-        raise EgressError(message) from None
+            raise Transient(f"{bridge.label} refused the call (HTTP {exc.code})",
+                            after=_retry_after(exc.headers)) from None
+        raise EgressError(f"{bridge.label} refused the call (HTTP {exc.code})") from None
     except (OSError, http.client.HTTPException, ValueError) as exc:  # network, truncated body, invalid JSON
         # Only a refused connection proves nothing was sent; anything later is uncertain (the model may have acted).
         status, derived = head()
@@ -399,10 +402,10 @@ def _attempt(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model
         error = NOT_SENT_UNREACHABLE if isinstance(reason, ConnectionRefusedError) and status is None \
             else f"uncertain:{type(exc).__name__}"
         _record(conn, actor, bridge, call_id, model, source_books, status, derived, error)
-        message = f"{bridge.label} unreachable or invalid answer: {type(exc).__name__}"
         if isinstance(reason, (ConnectionError, TimeoutError, http.client.IncompleteRead)):  # refused, lost, cut off
-            raise Transient(message, refused=error == NOT_SENT_UNREACHABLE) from None
-        raise EgressError(message) from None
+            raise Transient(f"{bridge.label} unreachable or invalid answer: {type(exc).__name__}",
+                            refused=error == NOT_SENT_UNREACHABLE) from None
+        raise EgressError(f"{bridge.label} unreachable or invalid answer: {type(exc).__name__}") from None
     status, derived = head()
     _record(conn, actor, bridge, call_id, model, source_books, status, derived, None)
     return payload
