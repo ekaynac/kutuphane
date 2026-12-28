@@ -1,4 +1,4 @@
-import { core } from "../api.js";
+import { core, inQueue } from "../api.js";
 import { ACCEPT, NOTE_KIND, ORIGIN, STANDING, pick } from "../labels.js";
 import { h, clear, append, chip, mono, when, short, loading, empty, errorState, notice, kv, isAbort } from "../ui.js";
 
@@ -51,9 +51,11 @@ function composer(who, signal, onDone) {
     e.preventDefault();
     if (!text.value.trim()) { text.focus(); return; }
     send.disabled = true;
-    clear(receipt).append(h("div", { class: "progress" }, h("span", { class: "spinner" }), "Not gönderiliyor…"));
+    const status = h("span", { text: "Not gönderiliyor…" });
+    clear(receipt).append(h("div", { class: "progress" }, h("span", { class: "spinner" }), status));
     try {
-      const r = await core("asistan").post("notes", { kind: kind.value, text: text.value, ...(claim.checked ? { origin: "human" } : {}) }, signal);
+      const sent = core("asistan").post("notes", { kind: kind.value, text: text.value, ...(claim.checked ? { origin: "human" } : {}) }, signal);
+      const r = await inQueue(sent, () => { status.textContent = "Model yoğun, sırada…"; }, signal);
       clear(receipt).append(receiptView(r));
       text.value = "";
       await onDone(r.ref);

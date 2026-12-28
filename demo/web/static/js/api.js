@@ -12,7 +12,7 @@ export class ApiError extends Error {
 
 const TITLES = {
   400: "İstek geçersiz", 403: "Erişim yok", 404: "Bulunamadı", 409: "Haklar değişti",
-  429: "Çok sık deniyorsun", 502: "Kütüphane çekirdeği yanıt vermedi", 503: "Servis şu an hazır değil",
+  429: "Model şu an yoğun", 502: "Kütüphane çekirdeği yanıt vermedi", 503: "Servis şu an hazır değil",
 };
 
 async function parse(res) {
@@ -43,7 +43,7 @@ async function request(url, opts = {}) {
 function explain(status, detail) {
   if (status === 403) return "Bu kullanıcının bu kaynağı görme hakkı yok. Bu, demonun beklenen davranışı olabilir.";
   if (status === 404) return detail && /erased/.test(detail) ? "Bu içerik yasal silme ile kaldırıldı." : "Böyle bir kayıt yok ya da bu kullanıcı göremiyor.";
-  if (status === 429) return detail || "Biraz bekleyip yeniden dene.";
+  if (status === 429) return /open jobs/.test(detail || "") ? "Bu kullanıcının üç sorusu zaten sırada; biri bitince yeniden dene." : detail || "Biraz bekleyip yeniden dene.";
   if (status === 502) return "Model hizmeti ya da çekirdek yanıt vermedi; biraz sonra yeniden dene.";
   if (status === 503) return detail || "Demo verisi hazırlanıyor; birkaç dakika sonra yeniden dene.";
   return detail || `Beklenmeyen yanıt (HTTP ${status}).`;
@@ -67,25 +67,47 @@ export function core(persona) {
   };
 }
 
-// The long call: ask as a background job and poll it. `onStatus(job, elapsedMs)` reports progress.
-export async function ask(persona, question, { signal, onStatus, timeoutMs = 150000 } = {}) {
-  const c = core(persona);
-  const started = await c.post("ask", { question }, signal);
-  const jobId = started?.job_id;
-  if (!jobId) throw new ApiError(502, "Çekirdek bir iş numarası vermedi.");
-  const t0 = Date.now();
-  try {
+// A call that uses the model may wait on the server for its turn. `onWait()` runs while calls wait there.
+export async function inQueue(call, onWait, signal) {
+  let done = false;
+  (async () => {
     for (;;) {
-      const job = await c.get(`jobs/${encodeURIComponent(jobId)}`, null, signal);
-      onStatus?.(job, Date.now() - t0);
-      if (job.status === "succeeded") return c.get(`jobs/${encodeURIComponent(jobId)}/result`, null, signal);
-      if (job.status === "failed") throw new ApiError(502, "Cevap hazırlanamadı.", job.error);
-      if (job.status === "cancelled") throw new ApiError(409, "Cevap iptal edildi.");
-      if (Date.now() - t0 > timeoutMs) throw new ApiError(503, "Cevap zamanında hazır olmadı.");
-      await sleep(1000, signal);
+      await sleep(1500, signal);
+      if (done) return;
+      const queue = await own("sira", null, signal);
+      if (!done && queue.waiting) onWait();
+    }
+  })().catch(() => {}); // only a hint: the call itself reports its errors
+  try { return await call; } finally { done = true; }
+}
+
+// The long call: ask as a background job and poll it. `onStatus(status, elapsedMs)` reports progress: "waiting" (on the
+// server, no job yet), then the status of the job. The question is sent once: one question makes one job. `timeoutMs` is
+// for everything: the time in the queues (with 3 open jobs, the last one may wait for two others), and a request that
+// never ends. The server cancels a job after 300 s, so the page gives up first and cancels it.
+export async function ask(persona, question, { signal, onStatus, timeoutMs = 240000 } = {}) {
+  const c = core(persona);
+  const t0 = Date.now();
+  const limit = AbortSignal.timeout(timeoutMs);
+  const stop = signal ? AbortSignal.any([signal, limit]) : limit;
+  let job = null; // the path of the job, when Core has made it
+  try {
+    const started = await inQueue(c.post("ask", { question }, stop), () => onStatus?.("waiting", Date.now() - t0), stop);
+    if (!started?.job_id) throw new ApiError(502, "Çekirdek bir iş numarası vermedi.");
+    job = `jobs/${encodeURIComponent(started.job_id)}`;
+    for (;;) {
+      const state = await c.get(job, null, stop);
+      onStatus?.(state.status, Date.now() - t0);
+      if (state.status === "succeeded") return await c.get(`${job}/result`, null, stop);
+      if (state.status === "failed") throw new ApiError(502, "Cevap hazırlanamadı.", state.error);
+      if (state.status === "cancelled") throw new ApiError(409, "Cevap iptal edildi.");
+      await sleep(1000, stop);
     }
   } catch (e) {
-    if (e?.name === "AbortError" || e?.status === 503) fetch(`${base(persona)}jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", keepalive: true }).catch(() => {});
+    // the visitor left, the time is over, or the service is away: nobody waits for the job
+    if (job && (stop.aborted || e?.status === 503)) fetch(`${base(persona)}${job}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", keepalive: true }).catch(() => {});
+    if (signal?.aborted) throw new DOMException("aborted", "AbortError");
+    if (limit.aborted) throw new ApiError(503, "Cevap zamanında hazır olmadı; biraz sonra yeniden dene.");
     throw e;
   }
 }
