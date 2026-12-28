@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.parse
 from collections import deque
+from concurrent import futures
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,7 +46,8 @@ PERSONAS = ("ayse", "misafir", "asistan", "kurator")
 MAX_BODY = 16 * 1024            # a request body from the browser
 MAX_UPSTREAM = 4 * 1024 * 1024  # a Core response that we pass on
 MAX_QUERY = 4096
-CORE_TIMEOUT = 30               # seconds; long answers use a background job, so no call waits for a model
+CORE_TIMEOUT = float(os.environ.get("CORE_TIMEOUT", "30"))  # seconds; long answers use a background job
+CORE_END_SECONDS = 600          # a search or a note that ran into CORE_TIMEOUT has ended in Core by then
 ASK_PER_MINUTE = int(os.environ.get("ASK_PER_MINUTE", "20"))  # model calls per minute: search and ask together
 # The bridge allows this subject 2 model calls at the same time (#306). Core runs 1 ask job at a time
 # (KUTUPHANE_JOB_WORKERS), and the stages of a job, a search or a note run one after the other. So 1 more call fits.
@@ -200,7 +202,7 @@ class Slots:
 
 
 MODEL_LIMIT = Limiter(ASK_PER_MINUTE, 60)  # one budget for search and ask
-CALL_SLOTS = Slots(MODEL_CONCURRENCY)  # held until Core answers
+CALL_SLOTS = Slots(MODEL_CONCURRENCY)  # held until Core answers, also when the visitor got a timeout before that
 ASK_SLOTS = Slots(ASK_JOBS)  # held until the job ends (see HeldJobs)
 SLOTS_OF = {("GET", "search"): CALL_SLOTS, ("POST", "notes"): CALL_SLOTS, ("POST", "ask"): ASK_SLOTS}
 # (principal, on_behalf_of) of each persona in Core (core/baslat.py): a job found in the database is checked with the
@@ -458,6 +460,14 @@ class CoreError(Exception):
     pass
 
 
+class CoreSlow(CoreError):
+    """No reply in CORE_TIMEOUT, but Core still works on the request. `call` is done when Core answers."""
+
+    def __init__(self, call: futures.Future):
+        super().__init__("no reply in time")
+        self.call = call
+
+
 def core_call(method: str, path: str, token: str | None = None, body: bytes | None = None, headers: dict | None = None,
               timeout: float = CORE_TIMEOUT) -> tuple[int, dict, bytes]:
     """One request to Core. `path` includes the query. Returns (status, lower-case headers, body)."""
@@ -478,6 +488,23 @@ def core_call(method: str, path: str, token: str | None = None, body: bytes | No
         raise CoreError(type(exc).__name__) from exc
     finally:
         conn.close()
+
+
+def watched_core_call(method: str, path: str, token: str, body: bytes | None) -> tuple[int, dict, bytes]:
+    """`core_call` in its own thread. The caller waits at most CORE_TIMEOUT and then gets CoreSlow; the thread keeps the
+    connection, so we learn when Core stops to use the model."""
+    call = futures.Future()
+
+    def run():
+        try:
+            call.set_result(core_call(method, path, token, body, timeout=CORE_END_SECONDS))
+        except Exception as exc:  # noqa: BLE001 - the waiting caller gets it, whatever it is
+            call.set_exception(exc)
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        return call.result(CORE_TIMEOUT)
+    except futures.TimeoutError:
+        raise CoreSlow(call) from None
 
 
 def core_json(path: str, persona: str, method: str = "GET", body: dict | None = None):
@@ -986,10 +1013,14 @@ class Handler(BaseHTTPRequestHandler):
         held = False
         try:
             try:
-                reply = self.ask_core(method, persona, path, query, body)
+                call = watched_core_call if slots is CALL_SLOTS else core_call
+                reply = self.ask_core(call, method, persona, path, query, body)
             except CoreError as exc:
                 log.warning("core call failed: %s %s: %s", method, path, exc)
-                if slots is ASK_SLOTS:
+                if isinstance(exc, CoreSlow):
+                    exc.call.add_done_callback(lambda _: slots.release())  # at once when Core answered just now
+                    held = True
+                elif slots is ASK_SLOTS:
                     held = HELD_JOBS.hold_lost(persona, body)  # Core may have taken the job
                 self.fail(502, "the library core did not answer")
                 return
@@ -1036,16 +1067,16 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def ask_core(self, method: str, persona: str, path: str, query: str,
+    def ask_core(self, call, method: str, persona: str, path: str, query: str,
                  body: bytes | None) -> tuple[int, dict, bytes] | None:
         """The reply of Core to the request, or None when the visitor got an error from us instead. CoreError when
-        Core gave no reply."""
+        Core gave no reply. `call` is `core_call` or `watched_core_call`."""
         token = token_of(persona)
         if token is None:
             self.fail(503, "Demo verisi hazırlanıyor; birkaç dakika sonra yeniden dene.")
             return None
         target = "/v1/" + urllib.parse.quote(path, safe="/") + (f"?{query}" if query else "")
-        status, head, data = core_call(method, target, token, body)
+        status, head, data = call(method, target, token, body)
         if status in (401, 503):
             drop_seed_cache()
         if status == 401:  # our own token is stale; the visitor did nothing wrong

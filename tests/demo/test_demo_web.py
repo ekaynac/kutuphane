@@ -470,6 +470,23 @@ def test_only_a_few_model_calls_run_at_once(fresh):
     assert web.get("api/k/ayse/v1/search?q=after")[0] == 200  # the slot is free again
 
 
+@pytest.mark.parametrize("slow", ["search", "note"])
+def test_a_call_that_core_still_works_on_keeps_its_slot_after_the_timeout(fresh, slow):
+    web = fresh(MODEL_CONCURRENCY="1", CORE_TIMEOUT="0.3")
+    web.core.search_delay = 1.2
+    started = time.monotonic()
+    if slow == "search":
+        assert web.get("api/k/ayse/v1/search?q=slow")[0] == 502
+    else:
+        assert web.post("api/k/asistan/v1/notes", {"kind": "lesson", "text": "t"})[0] == 502
+    assert time.monotonic() - started < 0.9  # the visitor does not wait for the end
+    web.core.search_delay = 0.0
+    assert web.get("api/k/misafir/v1/search?q=early")[0] == 429 and sira(web) == {"running": 1, "waiting": 0}
+    time.sleep(1.2)  # Core answers, and the place is free: once, not twice
+    assert sira(web) == {"running": 0, "waiting": 0}
+    assert [web.get(f"api/k/misafir/v1/search?q={i}")[0] for i in range(2)] == [200, 200]
+
+
 def test_a_running_ask_job_keeps_its_slot_until_it_ends(fresh):
     web = fresh(ASK_JOBS="1", JOB_CHECK_SECONDS="0.1")
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202

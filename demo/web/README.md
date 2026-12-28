@@ -57,6 +57,9 @@ A call that finds no free place waits: at most `QUEUE_SIZE` calls, each for at m
 which they came. When the queue is full or the wait ends, the answer is `429` with `Retry-After: 5`, and Core got no
 call. At most `ASK_JOBS` `ask` jobs are open; the next `ask` waits in the same queue.
 
+When Core does not answer a search or a note in `CORE_TIMEOUT`, the visitor gets a `502`, but the call keeps its place
+until Core answers: Core can still use the model for it.
+
 An `ask` job keeps its place until Core says that the job ended or is gone: a poll of the asking persona, or a check
 that one thread makes every `JOB_CHECK_SECONDS`. A job that runs longer than `JOB_CANCEL_SECONDS` is cancelled and keeps
 its place until it stops. When the reply of Core to an `ask` is lost, or is not a 4xx and has no job id, the place stays
@@ -101,6 +104,7 @@ does not stop the package story.
 | `PAKET_KITAP` | `tedarikci-paketi` | Book of the sample package. |
 | `DEFTER` | `ajan-defteri` | Journal for the notes of the agent. |
 | `ASK_PER_MINUTE`, `NOTES_PER_HOUR` | `20`, `30` | Shared limits (`ASK_PER_MINUTE` counts `search` and `ask` together). |
+| `CORE_TIMEOUT` | `30` | Seconds that a visitor waits for the reply of Core. |
 | `MODEL_CONCURRENCY` | `1` | Searches and notes at the same time. |
 | `ASK_JOBS` | `3` | Open `ask` jobs. Core refuses a fourth job of one persona. |
 | `QUEUE_SIZE`, `QUEUE_SECONDS` | `8`, `30` | Calls that may wait for the model, and how long each one waits. |
