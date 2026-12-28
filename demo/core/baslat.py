@@ -61,6 +61,7 @@ TOKEN_TTL = 36 * 3600               # longer than the longest time to the next r
 
 KURATOR, AYSE, MISAFIR, ASISTAN = "user:demo.kurator", "user:ayse.yilmaz", "user:misafir", "agent:demo-asistan"
 BOOKS = {  # slug -> title
+    "tanitim": "Şirket Tanıtımı",   # public: the only book that the guest reads
     "sirket-el-kitabi": "Şirket El Kitabı",
     "ik-el-kitabi": "İK El Kitabı",
     "teknik-notlar": "Teknik Notlar",
@@ -232,25 +233,26 @@ def set_grants() -> None:
         cli("grant", f"book:{book}", "read", KURATOR)
     for book in AYSE_BOOKS:
         cli("grant", f"book:{book}", "read", AYSE)
-    cli("grant", "book:sirket-el-kitabi", "read", MISAFIR)
+    cli("grant", "book:tanitim", "read", MISAFIR)   # never a book with internal rules (#305)
     cli("grant", "book:tedarikci-paketi", "propose", KURATOR)   # the curator submits the sample package over HTTP
 
 
 def check_and_ingest() -> None:
-    step("kstd-check and ingest of three books (this embeds every passage)")
+    step("kstd-check and ingest of the books (this embeds every passage)")
     work = WORK / "kitaplar"
     work.mkdir(parents=True)
     v1 = work / "ik-v1"
     shutil.copytree(VERI / "ik-el-kitabi", v1)
     shutil.copy2(VERI / "_ik-v1" / "ayrilan-calisan-mektubu.md", v1)
     shutil.copy2(VERI / "_ik-v1" / "kstd.yaml", v1 / "kstd.yaml")   # lists the erasable file too
-    for folder in (VERI / "sirket-el-kitabi", v1, VERI / "ik-el-kitabi", VERI / "teknik-notlar",
+    for folder in (VERI / "tanitim", VERI / "sirket-el-kitabi", v1, VERI / "ik-el-kitabi", VERI / "teknik-notlar",
                    VERI / "tedarikci-paketi"):
         out = cli("kstd-check", folder, ok=(0, 1))
         if "kstd L0: PASS" not in out:
             raise Hata(f"kstd-check failed for {folder.name}: run demo/core/kstd_yaz.py. {out.strip()[-300:]}")
-    for slug, folder in (("sirket-el-kitabi", VERI / "sirket-el-kitabi"), ("ik-el-kitabi", v1),
-                         ("ik-el-kitabi", VERI / "ik-el-kitabi"), ("teknik-notlar", VERI / "teknik-notlar")):
+    for slug, folder in (("tanitim", VERI / "tanitim"), ("sirket-el-kitabi", VERI / "sirket-el-kitabi"),
+                         ("ik-el-kitabi", v1), ("ik-el-kitabi", VERI / "ik-el-kitabi"),
+                         ("teknik-notlar", VERI / "teknik-notlar")):
         cli("ingest", folder, "--book", slug, "--title", BOOKS[slug], "--by", KURATOR, *POLICY, owner=True)
 
 

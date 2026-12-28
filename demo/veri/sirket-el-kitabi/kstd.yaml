@@ -10,7 +10,7 @@ notices:
   - "Kurgusal örnek veri: Örnek Lojistik A.Ş."
 items:
   - path: "giris.md"
-    digest: sha256:de41961ddd3e6d21c33a74c4f1d39032073e9ebc6d190a2c07cb80d26cda7125
+    digest: sha256:d7cc2b5ca1f8193f291d21c9f60ca802fee14b57f729b3f1dedf3fd7829cef0b
     origin: human
     valid_from: 2026-01-01
     confirmed_by: "user:demo.kurator"

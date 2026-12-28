@@ -6,7 +6,7 @@
 
 ## Bu el kitabı kimin için?
 
-Bu kitap tüm çalışanlar ve misafir danışmanlar içindir. Genel politikaları içerir: uzaktan çalışma, harcırah, bilgi güvenliği ve veri saklama. İnsan kaynaklarına özel konular (izin, maaş, performans) İK El Kitabı'ndadır ve yalnızca yetkili kişilere açıktır.
+Bu kitap yalnızca şirket çalışanları içindir. İç kuralları içerir: uzaktan çalışma, harcırah, bilgi güvenliği, tedarikçi seçimi ve veri saklama. İnsan kaynaklarına özel konular (izin, maaş, performans) İK El Kitabı'ndadır ve yalnızca yetkili kişilere açıktır.
 
 ## Değerlerimiz
 

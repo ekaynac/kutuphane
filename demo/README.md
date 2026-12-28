@@ -26,12 +26,18 @@ private network of this project. Do not copy this setting to a real install.
 
 | Persona | Principal | What it can read |
 |---|---|---|
-| `ayse` | `user:ayse.yilmaz` (HR specialist) | `sirket-el-kitabi`, `ik-el-kitabi`, `teknik-notlar`, `tedarikci-paketi`, `ajan-defteri` |
-| `misafir` | `user:misafir` (guest) | `sirket-el-kitabi` only |
+| `ayse` | `user:ayse.yilmaz` (HR specialist) | `tanitim`, `sirket-el-kitabi`, `ik-el-kitabi`, `teknik-notlar`, `tedarikci-paketi`, `ajan-defteri` |
+| `misafir` | `user:misafir` (guest) | `tanitim` only |
 | `asistan` | `agent:demo-asistan`, acting for `ayse` | The same books as `ayse`, through a delegation. It may propose notes to `ajan-defteri`. |
 | `kurator` | `user:demo.kurator` | Curator of every book. |
 
-A question whose answer is only in `ik-el-kitabi` shows the difference between `ayse` and `misafir`. The file
+The guest reads public content only: every internal rule is in `sirket-el-kitabi`, for staff (#305). Do not give the
+guest a second book, and do not put an internal rule in `tanitim`: `deploy/demo_ci/e2e.py` tries every read route as
+the guest and names the files that the guest may see. A visitor of the showcase can still choose the persona `ayse`;
+that is its purpose. The record screens show book names to every visitor, and never the text of a document.
+
+The first sample question has an answer for both personas. The answers of the others are only in staff books, so they
+show the difference between `ayse` and `misafir`. The file
 `ik-el-kitabi/maas-bantlari.md` has `ai_input: n`: a person reads it, an agent gets `text: null`, and an answer never
 uses it.
 
@@ -39,7 +45,8 @@ uses it.
 
 | Folder | Content |
 |---|---|
-| `sirket-el-kitabi` | 6 general policy files. |
+| `tanitim` | 3 public files: the company, its services, contact and visits. |
+| `sirket-el-kitabi` | 6 files for staff: the introduction and 5 internal policies. |
 | `ik-el-kitabi` | 5 HR files. One has `ai_input: n` (salary bands). One is a made-up personal-data card. |
 | `_ik-v1` | The first version of `ik-el-kitabi` had one more file, a made-up reference letter. The seed erases it by law (see below). |
 | `teknik-notlar` | 4 runbooks. One is `origin: assisted`, one is `origin: model`. |

@@ -38,7 +38,7 @@ export const PACKAGE_STATUS = { verified: "Doğrulandı, karar bekliyor", reject
 
 export const PERSONA = {
   ayse: { name: "Ayşe Yılmaz", short: "Ayşe (İK)", role: "İK uzmanı", principal: "user:ayse.yilmaz" },
-  misafir: { name: "Misafir", short: "Misafir", role: "yalnızca şirket el kitabını okur", principal: "user:misafir" },
+  misafir: { name: "Misafir", short: "Misafir", role: "yalnızca herkese açık tanıtım kitabını okur", principal: "user:misafir" },
   asistan: { name: "Demo asistan", short: "Asistan", role: "Ayşe adına çalışan ajan", principal: "agent:demo-asistan" },
   kurator: { name: "Demo küratör", short: "Küratör", role: "kitapların küratörü", principal: "user:demo.kurator" },
 };
