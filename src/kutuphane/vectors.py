@@ -196,11 +196,12 @@ def _reuse(conn, model: str, dims: int | None, rows: list) -> set[tuple[str, int
 
 
 def _embed(conn, embedder: llmdap.Routed, actor: Actor, book: str, batch: list, settings: Settings) -> list:
-    """One batch, retried with backoff. Every attempt is on record in `model_call`."""
+    """One batch, retried with the backoff of `settings` only (one attempt for each call, so the two retries do not
+    multiply). Every attempt is on record in `model_call`."""
     for attempt in range(settings.retries + 1):
         try:
             return llmdap.embed(conn, embedder, actor, [embedded_text(r[5]) for r in batch], source_books=[book],
-                                purpose="index")
+                                purpose="index", attempts=1)
         except llmdap.PolicyRefused:
             raise
         except llmdap.EgressError as exc:

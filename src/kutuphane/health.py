@@ -2,7 +2,8 @@
 not configure. The answer never names a route, a model or an address: a caller learns only what works.
 
 The model checks are real governed calls with fixed, book-free inputs (purpose `health`), so each one is in
-`model_call` like any other call. `llmdap` is true when the bridge answered at least one of them (any HTTP status).
+`model_call` like any other call. Each is one attempt: the answer says how the dependency is now. `llmdap` is true
+when the bridge answered at least one of them (any HTTP status).
 """
 from . import llmdap, retrieval
 from .gate import Actor
@@ -28,12 +29,12 @@ def check(conn, actor: Actor, bridge: llmdap.Bridge | None, model: str | None,
     out = {
         "db": conn.execute("SELECT true").fetchone()[0],
         "embedding": _probe(None if embedder is None else lambda: llmdap.embed(
-            conn, embedder, actor, [PURPOSE], source_books=[], purpose=PURPOSE)),
+            conn, embedder, actor, [PURPOSE], source_books=[], purpose=PURPOSE, attempts=1)),
         "rerank": _probe(None if reranker is None else lambda: llmdap.rerank(
-            conn, reranker, actor, PURPOSE, [PURPOSE, "ok"], source_books=[], purpose=PURPOSE)),
+            conn, reranker, actor, PURPOSE, [PURPOSE, "ok"], source_books=[], purpose=PURPOSE, attempts=1)),
         "chat": _probe(None if bridge is None or not model else lambda: llmdap.chat(
             conn, bridge, actor, model=model, messages=[{"role": "user", "content": "ok"}], source_books=[],
-            purpose=PURPOSE, options={"max_tokens": 1})),
+            purpose=PURPOSE, options={"max_tokens": 1}, attempts=1)),
     }
     stage_bridges = {"embedding": embedder and embedder.bridge, "rerank": reranker and reranker.bridge,
                      "chat": bridge if model else None}
