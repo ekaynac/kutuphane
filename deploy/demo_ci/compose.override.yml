@@ -29,4 +29,5 @@ services:
     ports: ["127.0.0.1:18080:8080"]
     environment:
       DEMO_TABAN: /poc/kutuphane/
+      ASK_PER_MINUTE: "200"   # the test asks more in a minute than the visitors may; tests/demo has the limit itself
       LLMDAP_URL: http://stub:8787

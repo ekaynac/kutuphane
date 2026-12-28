@@ -23,6 +23,15 @@ GUEST_BOOK = "tanitim"
 GUEST_FILES = ["hakkimizda.md", "hizmetler.md", "iletisim-ve-ziyaret.md"]   # all that the guest may read (#305)
 SUPPLIER_QUESTION = "Tedarikçi seçerken hangi şartlar aranır?"
 SUPPLIER_TEXT = ["yüzde 95", "ISO 9001", "500.000", "mali tablo", "deneme sipariş"]   # only in tedarikci-secimi.md
+# each sample question of the page (static/sorular.json) and the file with its answer
+SAMPLE_QUESTIONS = {
+    "Şirket hangi hizmetleri veriyor?": (GUEST_BOOK, "hizmetler.md"),
+    SUPPLIER_QUESTION: ("sirket-el-kitabi", "politika/tedarikci-secimi.md"),
+    "Uzaktan çalışma kuralları nelerdir?": ("sirket-el-kitabi", "politika/uzaktan-calisma.md"),
+    "Kişisel veriler ne kadar süre saklanır?": ("sirket-el-kitabi", "politika/veri-saklama.md"),
+    "Maaş bantları nelerdir?": ("ik-el-kitabi", "maas-bantlari.md"),
+}
+NO_AI_INPUT = "maas-bantlari.md"   # ai_input n: Ayşe reads it, and no answer uses it
 PASSED = 0
 
 
@@ -101,6 +110,36 @@ def leaks(answer, sent: str = "") -> list[str]:
     text = (answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)).casefold()
     names = [n for n in [*ALL_BOOKS, "tedarikci-secimi", "politika/"] if n != GUEST_BOOK and n not in sent]
     return [t for t in [*SUPPLIER_TEXT, *names] if t.casefold() in text]
+
+
+def sample_questions() -> None:
+    """#305: each sample question, by search and by `ask`, as Ayşe and as the guest."""
+    status, listed = jcall("GET", "static/sorular.json")
+    ok("samples: this test knows every sample question of the page", status == 200
+       and sorted(listed) == sorted(SAMPLE_QUESTIONS), (status, listed))
+    for question, (book, path) in SAMPLE_QUESTIONS.items():
+        search = f"search?q={urllib.parse.quote(question)}&k=20"
+
+        def is_answer(citation: str) -> bool:
+            return citation.startswith(f"{book}@") and f"/{path}#" in citation
+        status, found = jcall("GET", f"api/k/ayse/v1/{search}")
+        ok(f"samples: ayse finds {path}", status == 200 and any(is_answer(r["citation"]) for r in found["results"]),
+           (status, found))
+        status, found = jcall("GET", f"api/k/misafir/v1/{search}")
+        cited = [r["citation"] for r in found["results"]] if status == 200 else []
+        ok(f"samples: the guest finds public passages only ({path})", status == 200 and not leaks(found)
+           and all(c.startswith(f"{GUEST_BOOK}@") for c in cited)
+           and any(map(is_answer, cited)) == (book == GUEST_BOOK), (status, found))
+
+        # the stub model cites the first passage that it gets, so the book is the most that an answer can prove
+        status, theirs = settle("ayse", {"question": question, "book": [book]})
+        cited = [e["citation"] for e in theirs["evidence"]] if status == 200 and "evidence" in theirs else []
+        ok(f"samples: ayse gets an answer from {book}", theirs.get("status") == "answered" and cited
+           and all(c.startswith(f"{book}@") and NO_AI_INPUT not in c for c in cited), (status, theirs))
+        status, own = settle("misafir", {"question": question})
+        ok(f"samples: the guest's answer has public sources only ({path})",
+           status == 200 and own["status"] in ("answered", "not_in_library") and not leaks(own)
+           and all(e["citation"].startswith(f"{GUEST_BOOK}@") for e in own["evidence"]), (status, own))
 
 
 def guest_isolation() -> None:
@@ -262,7 +301,7 @@ def check() -> None:
     result = ask("ayse", "Yıllık izin talebi kaç gün önce yapılır?")
     ok("ask ayse: the citation opens", call("GET", "api/k/ayse/v1/citation?handle="
                                             + urllib.parse.quote(result["evidence"][0]["citation"]))[0] == 200)
-    ask("misafir", "Şirket hangi hizmetleri veriyor?")
+    sample_questions()
     guest_isolation()
 
     # --- records, package story, MCP, feed --------------------------------------------------------------------------
