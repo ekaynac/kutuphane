@@ -186,7 +186,7 @@ def optional_call(conn, bridge, purpose):
 def test_an_optional_stage_gets_one_quick_retry(conn, scripted, clock, purpose):  # the search has a result without it
     scripted.steps = [429] * 9
     optional_call(conn, scripted.bridge(), purpose)
-    assert scripted.requests == 2 and clock.now - 1000 <= 2
+    assert scripted.requests == 2 and clock.now - 1000 <= 1.25
 
 
 def test_an_optional_stage_does_not_wait_for_a_slow_gateway(conn, scripted, clock):
@@ -195,10 +195,25 @@ def test_an_optional_stage_does_not_wait_for_a_slow_gateway(conn, scripted, cloc
     assert scripted.requests == 1 and clock.waits == []
 
     def slow():
-        clock.now += 3
+        clock.now += 5
     scripted.steps, scripted.on_request = [504], slow   # the first attempt took the time already
     optional_call(conn, scripted.bridge(), "rerank")
     assert scripted.requests == 2 and clock.waits == []
+
+
+def test_the_quick_retry_itself_does_not_hang(conn, scripted, monkeypatch):  # real time: a fast 429, then silence
+    monkeypatch.setattr(llmdap, "OPTIONAL_RETRY_SECONDS", 0.8)
+    scripted.steps = [429, "stall"]
+    started = time.monotonic()
+    optional_call(conn, scripted.bridge(), "search")
+    assert 0.7 < time.monotonic() - started < 1.3 and scripted.requests == 2
+
+
+def test_no_quick_retry_starts_after_a_late_wake_up(conn, scripted, clock, monkeypatch):
+    monkeypatch.setattr(llmdap.time, "sleep", lambda seconds: clock.sleep(seconds + 10))
+    scripted.steps = [429]
+    optional_call(conn, scripted.bridge(), "search")
+    assert scripted.requests == 1
 
 
 def test_an_optional_stage_of_a_background_job_has_time(conn, scripted, clock):

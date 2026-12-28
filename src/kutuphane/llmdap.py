@@ -58,7 +58,8 @@ WAIT_SECONDS = 1.0         # before the second attempt; doubled for each further
 # A search or a note has a result also without these calls, and a person or an agent waits for it: only a quick retry.
 # A background job has time: there they get all the attempts.
 OPTIONAL_PURPOSES = frozenset({"search", "translate", "rerank", "note"})
-OPTIONAL_RETRY_SECONDS = 2.0  # no further attempt starts later than this after the start of such a call
+OPTIONAL_ATTEMPTS = 2
+OPTIONAL_RETRY_SECONDS = 5.0  # the second attempt ends at the latest this long after the start of the call
 TRANSIENT_STATUS = frozenset({429, 502, 503, 504})
 # refused, lost, cut off; not every ssl.SSLError: a bad certificate is final
 TRANSIENT_ERRORS = (ConnectionError, TimeoutError, http.client.IncompleteRead, ssl.SSLEOFError)
@@ -310,13 +311,13 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
     """One governed call: at most `attempts` attempts (`_attempt`) in TIMEOUT_SECONDS. Only a failure that can pass is
     tried again. The wait grows and is never shorter than the gateway asks; a wait that does not fit in the time left
     ends the call. An attempt that ran into that limit is the last one. An optional call outside a background job gets
-    a further attempt only within OPTIONAL_RETRY_SECONDS."""
+    OPTIONAL_ATTEMPTS, and the second one ends inside OPTIONAL_RETRY_SECONDS."""
     if purpose not in PURPOSES:
         raise ValueError(f"LLMDAP purpose must be one of {', '.join(PURPOSES)}")
     start = time.monotonic()
-    deadline = retry_until = start + TIMEOUT_SECONDS
+    deadline = retry_deadline = start + TIMEOUT_SECONDS
     if purpose in OPTIONAL_PURPOSES and _before_retry.get() is None:
-        retry_until = start + OPTIONAL_RETRY_SECONDS
+        attempts, retry_deadline = min(attempts, OPTIONAL_ATTEMPTS), start + OPTIONAL_RETRY_SECONDS
     attempt = 1
     while True:
         try:
@@ -326,12 +327,13 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
             failure = exc
             wait = max(WAIT_SECONDS * 2 ** (attempt - 1) * random.uniform(0.75, 1.25), exc.after or 0.0)
             limit = min(attempts, REFUSED_ATTEMPTS) if exc.refused else attempts
-            if attempt >= limit or time.monotonic() + wait >= retry_until:
+            if attempt >= limit or time.monotonic() + wait >= retry_deadline:
                 raise
             log.warning("%s; attempt %d of %d in %.1f s", exc, attempt + 1, limit, wait)
         time.sleep(wait)
         if (check := _before_retry.get()) is not None:
             check()
+        deadline = retry_deadline
         if time.monotonic() >= deadline:  # the wait or the check took longer than planned
             raise failure
         attempt += 1
