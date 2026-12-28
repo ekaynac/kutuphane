@@ -48,7 +48,7 @@ class Stack:
                     # the asks of the shared tests stay "running": only the tests of the slots set these two
                     "MODEL_CONCURRENCY": "100", "ASK_JOBS": "100", "JOB_CHECK_SECONDS": "3600",
                     "QUEUE_SIZE": "0",  # nobody waits, so a taken slot shows as a 429 at once; the queue has its tests
-                    "LOST_CALL_SECONDS": "0",  # else each new web server holds the places of searches at its start
+                    "RESTART_HOLD_SECONDS": "0",  # else each new web server gives no place to a search at its start
                     **env}
         self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=settings, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 10
@@ -471,39 +471,52 @@ def test_only_a_few_model_calls_run_at_once(fresh):
     assert web.get("api/k/ayse/v1/search?q=after")[0] == 200  # the slot is free again
 
 
-@pytest.mark.parametrize("slow", ["search", "note"])
-def test_a_call_that_core_still_works_on_keeps_its_slot_after_the_timeout(fresh, slow):
+def test_a_slow_search_or_note_gets_its_answer_while_core_works(fresh):  # an error only when Core has stopped to try
     web = fresh(MODEL_CONCURRENCY="1", CORE_TIMEOUT="0.3")
-    web.core.search_delay = 1.2
-    started = time.monotonic()
-    if slow == "search":
-        assert web.get("api/k/ayse/v1/search?q=slow")[0] == 502
-    else:
-        assert web.post("api/k/asistan/v1/notes", {"kind": "lesson", "text": "t"})[0] == 502
-    assert time.monotonic() - started < 0.9  # the visitor does not wait for the end
-    web.core.search_delay = 0.0
-    assert web.get("api/k/misafir/v1/search?q=early")[0] == 429 and sira(web) == {"running": 1, "waiting": 0}
-    time.sleep(1.2)  # Core answers, and the place is free: once, not twice
-    assert sira(web) == {"running": 0, "waiting": 0}
-    assert [web.get(f"api/k/misafir/v1/search?q={i}")[0] for i in range(2)] == [200, 200]
+    web.core.search_delay = 0.8
+    assert web.get("api/k/ayse/v1/search?q=slow")[0] == 200
+    assert web.post("api/k/asistan/v1/notes", {"kind": "lesson", "text": "t"})[0] == 201
 
 
-def test_a_lost_call_and_a_new_server_keep_the_place_for_a_while(fresh):  # Core may still use the model
-    web = fresh(MODEL_CONCURRENCY="2", LOST_CALL_SECONDS="1")
-    assert sira(web) == {"running": 2, "waiting": 0}  # for the searches that the last web server left in Core
-    assert web.get("api/k/ayse/v1/search?q=early")[0] == 429 and web.core.calls == []
-    time.sleep(1.1)
-    assert sira(web)["running"] == 0
+def test_a_lost_call_keeps_its_place_as_long_as_core_can_work_on_it(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", MODEL_CALL_SECONDS="1")
     web.core.search_drops = 1
     assert web.get("api/k/ayse/v1/search?q=lost")[0] == 502
-    assert sira(web)["running"] == 1
+    assert web.get("api/k/ayse/v1/search?q=early")[0] == 429 and sira(web)["running"] == 1
     time.sleep(1.1)
     assert sira(web)["running"] == 0 and web.get("api/k/ayse/v1/search?q=after")[0] == 200
+    web.core.search_delay = 1.3  # past the longest time: the place is free with the error, and only once
+    assert web.get("api/k/ayse/v1/search?q=too-slow")[0] == 502
+    time.sleep(0.1)
+    assert sira(web) == {"running": 0, "waiting": 0}
 
 
-def test_a_search_waits_for_the_place_of_a_lost_call_and_gets_no_error(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", LOST_CALL_SECONDS="0.8", QUEUE_SIZE="8")
+def test_a_new_server_gives_no_place_at_first_and_a_search_waits_for_it(fresh):  # the last one may have been killed
+    web = fresh(MODEL_CONCURRENCY="1", RESTART_HOLD_SECONDS="1", QUEUE_SIZE="8")
+    assert sira(web) == {"running": 1, "waiting": 0}
     assert together([lambda q=q: web.get(f"api/k/ayse/v1/search?q={q}")[0] for q in "ab"]) == [200, 200]
+    assert web.core.most_at_once == 1
+
+
+def test_a_stopped_server_ends_its_search_first(fresh):  # so the next server finds no call of this one in Core
+    web = fresh(MODEL_CONCURRENCY="1", QUEUE_SIZE="8")
+    web.core.search_delay = 1.0
+
+    def stop():
+        time.sleep(0.3)
+        web.proc.terminate()
+        web.proc.wait(timeout=5)
+        return web.core.at_once
+    assert together([lambda: web.get("api/k/ayse/v1/search?q=runs")[0], lambda: web.get("api/k/ayse/v1/search?q=waits")[0],
+                     stop], gap=0.05) == [200, 429, 0]
+    assert [c["path"] for c in web.core.calls] == ["/v1/search?q=runs"]
+
+
+def test_an_idle_server_stops_at_once(fresh):
+    web = fresh()
+    started = time.monotonic()
+    web.proc.terminate()
+    assert web.proc.wait(timeout=5) == 0 and time.monotonic() - started < 2
 
 
 def test_a_core_that_is_down_holds_no_place(fresh):  # no connection, so Core has no call

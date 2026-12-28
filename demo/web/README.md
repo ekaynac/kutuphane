@@ -42,9 +42,9 @@ Anything not listed gets `403`. The path is decoded once, and that one value is 
 | POST | `jobs/{id}/cancel` | No body. |
 | POST | `notes` | Only for persona `asistan`. The body is rebuilt from `kind`, `text` and `origin`. The server sets `book` to the journal. |
 
-Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core call timeout 30 s. `search` and `ask`
-share `ASK_PER_MINUTE` calls per minute. Visitors also share `NOTES_PER_HOUR` notes per hour (the gateway hides client
-addresses). Other routes have no limit.
+Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core call timeout 30 s (`search` and `notes`
+have more, see the queue). `search` and `ask` share `ASK_PER_MINUTE` calls per minute. Visitors also share
+`NOTES_PER_HOUR` notes per hour (the gateway hides client addresses). Other routes have no limit.
 
 #### The queue for the model
 
@@ -57,10 +57,13 @@ A call that finds no free place waits: at most `QUEUE_SIZE` calls, each for at m
 which they came. When the queue is full or the wait ends, the answer is `429` with `Retry-After: 5`, and Core got no
 call. At most `ASK_JOBS` `ask` jobs are open; the next `ask` waits in the same queue.
 
-When Core does not answer a search or a note in `CORE_TIMEOUT`, the visitor gets a `502`, but the call keeps its place
-until Core answers: Core can still use the model for it. When the connection breaks before the reply, the place stays
-taken for `LOST_CALL_SECONDS`. A server that starts does the same, for a call that the last server left in Core. New
-calls wait in the queue for that time.
+A search or a note keeps its place until Core answers. It has `MODEL_CALL_SECONDS`, the longest time that Core can use
+the model for it, so an error shows only when Core has stopped to try. When the connection breaks before the reply, the
+place stays taken until that time has passed.
+
+A server that gets a stop signal gives no new places and ends its running search or note first (`stop_grace_period` in
+`compose.yml`). A server that was killed can not do that, so each new server gives no place for `RESTART_HOLD_SECONDS`;
+new calls wait in the queue.
 
 An `ask` job keeps its place until Core says that the job ended or is gone: a poll of the asking persona, or a check
 that one thread makes every `JOB_CHECK_SECONDS`. A job that runs longer than `JOB_CANCEL_SECONDS` is cancelled and keeps
@@ -105,8 +108,9 @@ does not stop the package story.
 | `PAKET_KITAP` | `tedarikci-paketi` | Book of the sample package. |
 | `DEFTER` | `ajan-defteri` | Journal for the notes of the agent. |
 | `ASK_PER_MINUTE`, `NOTES_PER_HOUR` | `20`, `30` | Shared limits (`ASK_PER_MINUTE` counts `search` and `ask` together). |
-| `CORE_TIMEOUT` | `30` | Seconds that a visitor waits for the reply of Core. |
-| `LOST_CALL_SECONDS` | `20` | How long a search or a note keeps its place when its reply is lost. Keep it below `QUEUE_SECONDS`. |
+| `CORE_TIMEOUT` | `30` | Seconds to wait for a reply of Core, when the call does not wait for a model. |
+| `MODEL_CALL_SECONDS` | `250` | The same for a search or a note. Core has 2 model calls of at most 120 s for a search. |
+| `RESTART_HOLD_SECONDS` | `20` | A new server gives no place to searches and notes for this time. Keep it below `QUEUE_SECONDS`. |
 | `MODEL_CONCURRENCY` | `1` | Searches and notes at the same time. |
 | `ASK_JOBS` | `3` | Open `ask` jobs. Core refuses a fourth job of one persona. |
 | `QUEUE_SIZE`, `QUEUE_SECONDS` | `8`, `30` | Calls that may wait for the model, and how long each one waits. |
