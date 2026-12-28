@@ -177,6 +177,37 @@ def test_all_attempts_share_one_time_limit(conn, scripted, clock):
     assert scripted.requests == 3                       # 50 + 1 + 50 + 2 s: the third attempt ends after the limit
 
 
+def optional_call(conn, bridge, purpose):
+    with pytest.raises(llmdap.EgressError):
+        llmdap.embed(conn, llmdap.Routed(bridge, "m"), Actor(U), ["x"], source_books=[], purpose=purpose)
+
+
+@pytest.mark.parametrize("purpose", ["search", "translate", "rerank", "note"])
+def test_an_optional_stage_gets_one_quick_retry(conn, scripted, clock, purpose):  # the search has a result without it
+    scripted.steps = [429] * 9
+    optional_call(conn, scripted.bridge(), purpose)
+    assert scripted.requests == 2 and clock.now - 1000 <= 2
+
+
+def test_an_optional_stage_does_not_wait_for_a_slow_gateway(conn, scripted, clock):
+    scripted.steps = [(429, {"Retry-After": "5"})]
+    optional_call(conn, scripted.bridge(), "search")
+    assert scripted.requests == 1 and clock.waits == []
+
+    def slow():
+        clock.now += 3
+    scripted.steps, scripted.on_request = [504], slow   # the first attempt took the time already
+    optional_call(conn, scripted.bridge(), "rerank")
+    assert scripted.requests == 2 and clock.waits == []
+
+
+def test_an_optional_stage_of_a_background_job_has_time(conn, scripted, clock):
+    scripted.steps = [429] * 9
+    with llmdap.before_retry(lambda: None):
+        optional_call(conn, scripted.bridge(), "search")
+    assert scripted.requests == 4
+
+
 def test_our_own_timeout_is_the_last_attempt(conn, scripted, monkeypatch):
     monkeypatch.setattr(llmdap, "TIMEOUT_SECONDS", 1.0)
     release = threading.Event()

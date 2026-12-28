@@ -15,6 +15,8 @@ For the terms, read [concepts.md](concepts.md).
   call had before. Before this change, one short `429` failed an `ask`, or made a search worse.
 - A refusal (`400`, `401`, `403`, the egress check) is still final. A background job stays one job, and a cancel stops
   it before the next attempt. A call that fails can take longer to give its error.
+- A search does not wait long: its optional model calls get one quick retry inside 2 seconds, and then it answers
+  without them, as before.
 - Indexing (`ingest`, `index`) already tried again; now it follows `Retry-After` and does not repeat a refusal.
 - No new setting, tool, route, error text or migration. See
   [operations.md](operations.md#model-calls-that-are-tried-again).

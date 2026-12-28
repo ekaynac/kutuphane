@@ -1441,6 +1441,9 @@ and note embeddings, through LLMDAP or a direct provider.
   (`Retry-After`). When the connection is refused (the gateway is down), there are 2 attempts.
 - All attempts and waits of one call share one limit of 120 seconds, also when the answer comes slowly. When the next
   wait does not fit, the call fails.
+- A search or a note has a result also without its model calls (query embedding, translation, reranking, note
+  embedding). So each of these calls gets one quick retry only, inside 2 seconds; then the search answers with what it
+  has, and `retrieval` says `failed` for the stage. In a background `ask` they get all the attempts.
 - Any other status (for example `400`, `401`, `403`), an invalid answer and a refused egress check are final.
 - The egress check runs before each attempt, and each attempt is its own `model_call` row. So a call that worked in
   the end can also have rows with an error.

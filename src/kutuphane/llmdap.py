@@ -55,6 +55,10 @@ TIMEOUT_SECONDS = 120      # one call, with all its attempts and the waits betwe
 ATTEMPTS = 4               # at most, the first one included
 REFUSED_ATTEMPTS = 2       # nobody listens: the gateway is down, not busy. One more try covers a quick restart
 WAIT_SECONDS = 1.0         # before the second attempt; doubled for each further one, plus or minus a quarter
+# A search or a note has a result also without these calls, and a person or an agent waits for it: only a quick retry.
+# A background job has time: there they get all the attempts.
+OPTIONAL_PURPOSES = frozenset({"search", "translate", "rerank", "note"})
+OPTIONAL_RETRY_SECONDS = 2.0  # no further attempt starts later than this after the start of such a call
 TRANSIENT_STATUS = frozenset({429, 502, 503, 504})
 # refused, lost, cut off; not every ssl.SSLError: a bad certificate is final
 TRANSIENT_ERRORS = (ConnectionError, TimeoutError, http.client.IncompleteRead, ssl.SSLEOFError)
@@ -277,8 +281,9 @@ _before_retry: contextvars.ContextVar = contextvars.ContextVar("before_retry", d
 
 @contextlib.contextmanager
 def before_retry(check):
-    """While it is open, `check()` runs before each further attempt of a call in this thread; it raises to stop the
-    call. A background job stops there when it was cancelled or its lease ended."""
+    """For a background job. While it is open, `check()` runs before each further attempt of a call in this thread; it
+    raises to stop the call, when the job was cancelled or its lease ended. Nobody waits on the line for a job, so its
+    optional calls get all the attempts too (see `_post`)."""
     token = _before_retry.set(check)
     try:
         yield
@@ -304,10 +309,14 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
           purpose: str, attempts: int = ATTEMPTS) -> dict:
     """One governed call: at most `attempts` attempts (`_attempt`) in TIMEOUT_SECONDS. Only a failure that can pass is
     tried again. The wait grows and is never shorter than the gateway asks; a wait that does not fit in the time left
-    ends the call. An attempt that ran into that limit is the last one."""
+    ends the call. An attempt that ran into that limit is the last one. An optional call outside a background job gets
+    a further attempt only within OPTIONAL_RETRY_SECONDS."""
     if purpose not in PURPOSES:
         raise ValueError(f"LLMDAP purpose must be one of {', '.join(PURPOSES)}")
-    deadline = time.monotonic() + TIMEOUT_SECONDS
+    start = time.monotonic()
+    deadline = retry_until = start + TIMEOUT_SECONDS
+    if purpose in OPTIONAL_PURPOSES and _before_retry.get() is None:
+        retry_until = start + OPTIONAL_RETRY_SECONDS
     attempt = 1
     while True:
         try:
@@ -317,7 +326,7 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
             failure = exc
             wait = max(WAIT_SECONDS * 2 ** (attempt - 1) * random.uniform(0.75, 1.25), exc.after or 0.0)
             limit = min(attempts, REFUSED_ATTEMPTS) if exc.refused else attempts
-            if attempt >= limit or time.monotonic() + wait >= deadline:
+            if attempt >= limit or time.monotonic() + wait >= retry_until:
                 raise
             log.warning("%s; attempt %d of %d in %.1f s", exc, attempt + 1, limit, wait)
         time.sleep(wait)
