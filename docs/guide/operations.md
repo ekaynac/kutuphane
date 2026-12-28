@@ -1446,7 +1446,8 @@ and note embeddings, through LLMDAP or a direct provider.
   the end can also have rows with an error.
 - A background job stays one job. It stops before the next attempt when it was cancelled.
 - `GET /v1/health` makes one attempt. Indexing (`ingest`, `index`) has the same rules with 3 attempts and longer waits
-  (5 and 10 seconds): a final failure is no longer sent again.
+  (5 and 10 seconds): a final failure is no longer sent again. No person waits for it, so each of its attempts has the
+  120 seconds of a call, as before.
 
 These numbers are fixed; there is no setting.
 

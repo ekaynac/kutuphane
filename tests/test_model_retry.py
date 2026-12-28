@@ -1,5 +1,6 @@
 """#306: a model call that fails for a moment is sent again a few times, inside one time limit; a refusal is final."""
 import json
+import socket
 import threading
 import time
 import types
@@ -196,6 +197,22 @@ def test_an_answer_that_comes_slowly_does_not_pass_the_limit(conn, scripted, mon
         chat(conn, scripted.bridge())
     assert time.monotonic() - started < 1.5 and scripted.requests == 1
     assert rows(conn) == [(status, "uncertain:TimeoutError")]
+    time.sleep(0.3)                                     # the bridge still sends for 2 s: the connection was closed
+    assert not [t for t in threading.enumerate() if t.name == "model-call"]
+
+
+def test_a_connection_that_opens_after_the_limit_is_closed(conn, scripted, monkeypatch):
+    monkeypatch.setattr(llmdap, "TIMEOUT_SECONDS", 0.3)
+    real = socket.create_connection
+
+    def slow_connect(*args, **kw):
+        time.sleep(0.6)
+        return real(*args, **kw)
+    monkeypatch.setattr(socket, "create_connection", slow_connect)
+    with pytest.raises(llmdap.EgressError, match="TimeoutError"):
+        chat(conn, scripted.bridge())
+    time.sleep(0.6)
+    assert scripted.requests == 0 and not [t for t in threading.enumerate() if t.name == "model-call"]
 
 
 @pytest.mark.parametrize("steps,requests,waits", [
@@ -205,11 +222,11 @@ def test_indexing_follows_the_same_rules(conn, scripted, monkeypatch, steps, req
     slept = []
     monkeypatch.setattr(vectors, "time", types.SimpleNamespace(sleep=slept.append))
     monkeypatch.setattr(vectors, "embedded_text", lambda text: text)
-    scripted.steps = steps
-    with pytest.raises(llmdap.EgressError):             # the stub gives no embeddings: a 200 fails too, and is final
+    scripted.steps = list(steps)
+    with pytest.raises(llmdap.EgressError) as err:      # the stub gives no embeddings: a 200 fails too, and is final
         vectors._embed(conn, llmdap.Routed(scripted.bridge(), "m"), Actor(U), "kitap", [(0, 0, 0, 0, 0, "x")],
                        vectors.Settings())
-    assert scripted.requests == requests and slept == waits
+    assert (scripted.requests, slept) == (requests, waits), err.value
 
 
 @pytest.mark.parametrize("error", [TimeoutError("early"), urllib.error.URLError(TimeoutError("early"))])

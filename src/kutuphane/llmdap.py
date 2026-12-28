@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import random
+import socket
 import threading
 import time
 import uuid
@@ -89,7 +90,40 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+class _Request(urllib.request.Request):
+    """A request that another thread can stop: `abort` ends its connection, so a read that waits returns at once."""
+    sock: socket.socket | None = None
+    aborted = False
+
+    def abort(self) -> None:
+        self.aborted = True
+        if self.sock is not None:
+            with contextlib.suppress(OSError):  # the connection has ended already
+                self.sock.shutdown(socket.SHUT_RDWR)
+
+
+class _Abortable:
+    """For a urllib handler: each connection gives its socket to its `_Request`."""
+
+    def do_open(self, http_class, req, **kw):
+        class Connection(http_class):
+            def connect(self):
+                super().connect()
+                req.sock = self.sock
+                if getattr(req, "aborted", False):  # the time ended during the connect: `abort` saw no socket
+                    raise TimeoutError("the connection did not open in time")
+        return super().do_open(Connection, req, **kw)
+
+
+class _HTTPHandler(_Abortable, urllib.request.HTTPHandler):
+    pass
+
+
+class _HTTPSHandler(_Abortable, urllib.request.HTTPSHandler):
+    pass
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
 
 
 ROUTE_CLASSES = ("local", "cloud")
@@ -274,11 +308,13 @@ def _post(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model: s
 class _Exchange:
     """One request and its whole answer before a deadline. A socket timeout is for one read only, so an answer that
     comes slowly (its headers or its body) could take for ever. The request runs in its own thread, and we wait for
-    it until the deadline. `status` and `headers` stay readable when the body fails."""
+    it until the deadline; then its connection is closed, which ends the thread. `head` is readable also when the
+    body fails."""
 
-    def __init__(self, request: urllib.request.Request):
+    def __init__(self, request: _Request):
         self.request = request
-        self.status = self.headers = self.body = self.error = None
+        self.status = self.headers = self.body = self.error = None  # written by the thread
+        self.head = (None, None)  # the status and the headers as they were when the exchange ended
 
     def _run(self, timeout: float) -> None:
         try:
@@ -293,10 +329,13 @@ class _Exchange:
         thread = threading.Thread(target=self._run, args=(left,), name="model-call", daemon=True)
         thread.start()
         thread.join(left)
+        if thread.is_alive():
+            self.head = (self.status, self.headers)  # before the abort: it makes a half answer look complete
+            self.request.abort()
+            raise TimeoutError("the answer did not end in time")
+        self.head = (self.status, self.headers)
         if self.error is not None:
             raise self.error
-        if self.body is None:
-            raise TimeoutError("the answer did not end in time")
         return self.body
 
 
@@ -315,13 +354,13 @@ def _attempt(conn, bridge: Bridge, actor: Actor, path: str, body: dict, *, model
     if not direct:
         headers |= {"x-llmdap-correlation-id": call_id, "x-llmdap-for-subject": actor.on_behalf_of or actor.principal,
                     "x-llmdap-purpose": purpose}
-    request = urllib.request.Request(f"{bridge.url}{path}" if direct else f"{bridge.url}/bridge/{bridge.route}{path}",
-                                     data=json.dumps(body).encode(), headers=headers, method="POST")
+    request = _Request(f"{bridge.url}{path}" if direct else f"{bridge.url}/bridge/{bridge.route}{path}",
+                       data=json.dumps(body).encode(), headers=headers, method="POST")
     exchange = _Exchange(request)
 
     def head() -> tuple:
         """The status and the derived id of the answer, as far as it came."""
-        status, headers = exchange.status, exchange.headers
+        status, headers = exchange.head
         return status, headers.get("x-llmdap-correlation-id-derived") if status is not None and not direct else None
     try:
         payload = json.loads(exchange.finish(deadline))
