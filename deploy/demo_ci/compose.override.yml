@@ -30,4 +30,5 @@ services:
     environment:
       DEMO_TABAN: /poc/kutuphane/
       ASK_PER_MINUTE: "200"   # the test asks more in a minute than the visitors may; tests/demo has the limit itself
+      START_HOLD_SECONDS: "20"   # not the 250 s of the demo: a call of the stub bridge ends in seconds
       LLMDAP_URL: http://stub:8787

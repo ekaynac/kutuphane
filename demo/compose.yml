@@ -69,7 +69,6 @@ services:
     build:
       context: ./web
     restart: unless-stopped
-    stop_grace_period: 260s   # a stop first ends the running search or note (MODEL_CALL_SECONDS); mostly that is seconds
     read_only: true
     environment:
       CEKIRDEK_DOSYA_URL: http://core:8081/   # tokens, hazir.json, read-only database address (no shared volume)

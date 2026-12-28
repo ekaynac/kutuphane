@@ -49,7 +49,8 @@ CORE_TIMEOUT = float(os.environ.get("CORE_TIMEOUT", "30"))  # seconds; long answ
 # A search makes at most 2 model calls in Core (embedding, rerank; the demo has no translation), a note makes 1, and Core
 # ends each within 120 s, its retries included. So a search or a note no longer uses the model this long after its start.
 MODEL_CALL_SECONDS = float(os.environ.get("MODEL_CALL_SECONDS", "250"))
-RESTART_HOLD_SECONDS = float(os.environ.get("RESTART_HOLD_SECONDS", "20"))  # see hold_call_slots_after_a_crash
+# A new server does not know if the last one left a search in Core. So it lets no search or note through for that time.
+START_HOLD_SECONDS = float(os.environ.get("START_HOLD_SECONDS", MODEL_CALL_SECONDS))
 ASK_PER_MINUTE = int(os.environ.get("ASK_PER_MINUTE", "20"))  # model calls per minute: search and ask together
 # The bridge allows this subject 2 model calls at the same time (#306). Core runs 1 ask job at a time
 # (KUTUPHANE_JOB_WORKERS), and the stages of a job, a search or a note run one after the other. So 1 more call fits.
@@ -158,18 +159,19 @@ class Limiter:
 
 class Slots:
     """At most `count` holders at the same time. `take` waits for its turn in a queue that all `Slots` share: at most
-    QUEUE_SIZE callers, each for at most QUEUE_SECONDS. The first caller in the queue is served first."""
+    QUEUE_SIZE callers, each for at most QUEUE_SECONDS, counted from `opens_at` when that is later. The first caller in
+    the queue is served first."""
 
     changed = threading.Condition()  # guards every field of every Slots
     waiting = 0  # callers in the shared queue
-    closing = False  # the server stops: nobody gets a place any more
 
     def __init__(self, count: int):
         self.count, self.used, self.line = count, 0, deque()
+        self.opens_at = 0.0  # no place is free before this time (START_HOLD_SECONDS)
 
     def take_now(self) -> bool:
         with Slots.changed:
-            if Slots.closing or self.used >= self.count or self.line:
+            if self.used >= self.count or self.line:
                 return False
             self.used += 1
             return True
@@ -177,16 +179,16 @@ class Slots:
     def take(self) -> bool:
         if self.take_now():
             return True
-        me, deadline = object(), time.monotonic() + QUEUE_SECONDS
+        me, deadline = object(), max(time.monotonic(), self.opens_at) + QUEUE_SECONDS
         with Slots.changed:
             if Slots.waiting >= QUEUE_SIZE:
                 return False
             Slots.waiting += 1
             self.line.append(me)
             try:
-                while Slots.closing or self.used >= self.count or self.line[0] is not me:
+                while self.used >= self.count or self.line[0] is not me:
                     left = deadline - time.monotonic()
-                    if Slots.closing or left <= 0:
+                    if left <= 0:
                         return False
                     Slots.changed.wait(left)
                 self.used += 1
@@ -202,13 +204,6 @@ class Slots:
                 raise RuntimeError("a slot was given back twice")
             self.used -= 1
             Slots.changed.notify_all()
-
-    def close(self, seconds: float) -> None:
-        """Give no more places, and wait until the holders are done."""
-        with Slots.changed:
-            Slots.closing = True
-            Slots.changed.notify_all()
-            Slots.changed.wait_for(lambda: self.used == 0, seconds)
 
 
 MODEL_LIMIT = Limiter(ASK_PER_MINUTE, 60)  # one budget for search and ask
@@ -506,12 +501,10 @@ def free_call_slot_in(seconds: float) -> None:
     timer.start()
 
 
-def hold_call_slots_after_a_crash() -> None:
-    """A server that is stopped first ends its searches and notes (see `main`). One that was killed may have left them in
-    Core, so a new server gives no place for a short time. Not MODEL_CALL_SECONDS: nearly all searches end in seconds,
-    and each start would be without a search for minutes."""
+def hold_call_slots_at_the_start() -> None:
+    CALL_SLOTS.opens_at = time.monotonic() + START_HOLD_SECONDS
     while CALL_SLOTS.take_now():
-        free_call_slot_in(RESTART_HOLD_SECONDS)
+        free_call_slot_in(START_HOLD_SECONDS)
 
 
 def core_json(path: str, persona: str, method: str = "GET", body: dict | None = None):
@@ -1152,8 +1145,8 @@ class Server(ThreadingHTTPServer):
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     HELD_JOBS.start()  # before the port opens: the first model call should find the open jobs held
-    if RESTART_HOLD_SECONDS > 0:
-        hold_call_slots_after_a_crash()
+    if START_HOLD_SECONDS > 0:
+        hold_call_slots_at_the_start()
     server = Server(("0.0.0.0", PORT), Handler)
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     log.info("serving %s on port %d, core at %s", BASE, PORT, CORE.geturl())
@@ -1161,7 +1154,6 @@ def main() -> None:
         server.serve_forever()
     finally:
         server.server_close()
-        CALL_SLOTS.close(MODEL_CALL_SECONDS)  # the next server must not find a call of this one in Core
 
 
 if __name__ == "__main__":

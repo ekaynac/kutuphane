@@ -21,8 +21,7 @@ export async function runAsk(mount, persona, question, signal) {
         status.textContent = `${text} · ${Math.round(ms / 1000)} sn`;
       },
     });
-    status.textContent = "Cevap hazır, kaynaklar denetleniyor…";
-    clear(mount).append(answerView(answer, await found, persona));
+    clear(mount).append(answerView(answer, found, persona));  // the search may still wait for the model
   } catch (e) {
     if (isAbort(e)) return;
     clear(mount).append(errorState(e, () => runAsk(mount, persona, question, signal)));
@@ -33,7 +32,8 @@ function withheldHits(search) {
   return (search?.results || []).filter((r) => r.withheld || (r.item && r.item.ai_use?.ai_input !== "y"));
 }
 
-export function answerView(answer, search, persona) {
+/** `found` is the promise of the search (its value has `failed` when it failed); its part of the view comes later. */
+export function answerView(answer, found, persona) {
   const sources = answer.evidence || [];
   const byN = new Map(sources.map((s) => [s.n, s]));
   const root = h("div", { class: "stack" });
@@ -50,22 +50,26 @@ export function answerView(answer, search, persona) {
     root.append(h("div", null, h("h3", { text: "Kaynaklar" }), h("ol", { class: "sources" }, sources.map((s) => sourceRow(s, persona)))));
   }
 
-  const skipped = withheldHits(search);
-  if (search?.failed) {
-    root.append(notice("warn", "Modele verilmeyen kaynaklar kontrol edilemedi", search.failed.message));
-  } else if (skipped.length) {
-    root.append(h("div", { class: "withheld" },
-      h("strong", { text: `${skipped.length} kaynak modele gönderilmedi` }),
-      h("div", { class: "small", text: "Bu dosyalar arama sonucunda çıktı, ama hakları yapay zekâ girdisine izin vermediği için cevabı yazan modele verilmedi." }),
-      h("ul", null, skipped.map((r) => h("li", null, mono(parseHandle(r.citation).path), " ", h("span", { class: "small muted" }, "(ai_input: n)"))))));
-  } else {
-    root.append(h("p", { class: "small muted" }, "Bu aramada modele verilmesi yasak bir kaynak çıkmadı."));
-  }
+  const withheld = h("div", { role: "status" }, h("p", { class: "small muted" }, "Modele verilmeyen kaynaklar denetleniyor… Model yoğunsa bu birkaç dakika sürebilir."));
+  root.append(withheld);
+  found.then((search) => withheld.replaceChildren(withheldView(search)));
 
   const stages = Object.entries(answer.retrieval || {}).map(([k, v]) => `${STAGE[k] ?? k}: ${RETRIEVAL[v] ?? v}`);
   root.append(h("p", { class: "small faint" }, answer.id && ["Cevap kaydı ", mono(answer.id), ". "], stages.length ? `Arama aşamaları: ${stages.join(" · ")}. ` : "",
     h("a", { href: "#/kayit", text: "Model çağrı kayıtları" }), "."));
   return root;
+}
+
+function withheldView(search) {
+  if (search?.failed) return notice("warn", "Modele verilmeyen kaynaklar kontrol edilemedi", search.failed.message);
+  const skipped = withheldHits(search);
+  if (skipped.length) {
+    return h("div", { class: "withheld" },
+      h("strong", { text: `${skipped.length} kaynak modele gönderilmedi` }),
+      h("div", { class: "small", text: "Bu dosyalar arama sonucunda çıktı, ama hakları yapay zekâ girdisine izin vermediği için cevabı yazan modele verilmedi." }),
+      h("ul", null, skipped.map((r) => h("li", null, mono(parseHandle(r.citation).path), " ", h("span", { class: "small muted" }, "(ai_input: n)")))));
+  }
+  return h("p", { class: "small muted" }, "Bu aramada modele verilmesi yasak bir kaynak çıkmadı.");
 }
 
 function citeBody(text, byN, persona) {

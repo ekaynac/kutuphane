@@ -61,9 +61,11 @@ A search or a note keeps its place until Core answers. It has `MODEL_CALL_SECOND
 the model for it, so an error shows only when Core has stopped to try. When the connection breaks before the reply, the
 place stays taken until that time has passed.
 
-A server that gets a stop signal gives no new places and ends its running search or note first (`stop_grace_period` in
-`compose.yml`). A server that was killed can not do that, so each new server gives no place for `RESTART_HOLD_SECONDS`;
-new calls wait in the queue.
+A new server can not know if the last one left a search in Core. So it lets no search or note through for its first
+`START_HOLD_SECONDS`, about 4 minutes (decision of Enes, 2026-12-28: never more calls than the bridge allows). Searches
+that come in this time wait in the queue and get no error, up to `QUEUE_SIZE`; their `QUEUE_SECONDS` start when the
+time ends. An `ask` does not wait: the page shows the answer at once, and the check of the sources that the model did
+not get (a search) follows when it ends.
 
 An `ask` job keeps its place until Core says that the job ended or is gone: a poll of the asking persona, or a check
 that one thread makes every `JOB_CHECK_SECONDS`. A job that runs longer than `JOB_CANCEL_SECONDS` is cancelled and keeps
@@ -110,7 +112,7 @@ does not stop the package story.
 | `ASK_PER_MINUTE`, `NOTES_PER_HOUR` | `20`, `30` | Shared limits (`ASK_PER_MINUTE` counts `search` and `ask` together). |
 | `CORE_TIMEOUT` | `30` | Seconds to wait for a reply of Core, when the call does not wait for a model. |
 | `MODEL_CALL_SECONDS` | `250` | The same for a search or a note. Core has 2 model calls of at most 120 s for a search. |
-| `RESTART_HOLD_SECONDS` | `20` | A new server gives no place to searches and notes for this time. Keep it below `QUEUE_SECONDS`. |
+| `START_HOLD_SECONDS` | `MODEL_CALL_SECONDS` | A new server lets no search or note through for this time. A smaller value is only safe when the model answers faster (the CI test). |
 | `MODEL_CONCURRENCY` | `1` | Searches and notes at the same time. |
 | `ASK_JOBS` | `3` | Open `ask` jobs. Core refuses a fourth job of one persona. |
 | `QUEUE_SIZE`, `QUEUE_SECONDS` | `8`, `30` | Calls that may wait for the model, and how long each one waits. |

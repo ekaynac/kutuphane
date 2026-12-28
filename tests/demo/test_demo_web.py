@@ -48,7 +48,7 @@ class Stack:
                     # the asks of the shared tests stay "running": only the tests of the slots set these two
                     "MODEL_CONCURRENCY": "100", "ASK_JOBS": "100", "JOB_CHECK_SECONDS": "3600",
                     "QUEUE_SIZE": "0",  # nobody waits, so a taken slot shows as a 429 at once; the queue has its tests
-                    "RESTART_HOLD_SECONDS": "0",  # else each new web server gives no place to a search at its start
+                    "START_HOLD_SECONDS": "0",  # else each new web server lets no search through at its start
                     **env}
         self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=settings, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 10
@@ -491,32 +491,24 @@ def test_a_lost_call_keeps_its_place_as_long_as_core_can_work_on_it(fresh):
     assert sira(web) == {"running": 0, "waiting": 0}
 
 
-def test_a_new_server_gives_no_place_at_first_and_a_search_waits_for_it(fresh):  # the last one may have been killed
-    web = fresh(MODEL_CONCURRENCY="1", RESTART_HOLD_SECONDS="1", QUEUE_SIZE="8")
+def test_a_new_server_lets_no_search_through_as_long_as_an_old_one_can_run(fresh):  # the last server may have left one
+    started = time.monotonic()  # the queue time is shorter than the hold: the searches wait for both, with no error
+    web = fresh(MODEL_CONCURRENCY="1", MODEL_CALL_SECONDS="2", START_HOLD_SECONDS="2", QUEUE_SIZE="8", QUEUE_SECONDS="0.5")
     assert sira(web) == {"running": 1, "waiting": 0}
-    assert together([lambda q=q: web.get(f"api/k/ayse/v1/search?q={q}")[0] for q in "ab"]) == [200, 200]
-    assert web.core.most_at_once == 1
+
+    def ask_while_searches_wait():
+        assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202 and time.monotonic() - started < 1.8
+        return web.core.calls == []
+    assert together([lambda: web.get("api/k/ayse/v1/search?q=a")[0], lambda: web.get("api/k/ayse/v1/search?q=b")[0],
+                     ask_while_searches_wait], gap=0.05) == [200, 200, True]
+    assert time.monotonic() - started >= 2 and web.core.most_at_once == 1
 
 
-def test_a_stopped_server_ends_its_search_first(fresh):  # so the next server finds no call of this one in Core
-    web = fresh(MODEL_CONCURRENCY="1", QUEUE_SIZE="8")
-    web.core.search_delay = 1.0
-
-    def stop():
-        time.sleep(0.3)
-        web.proc.terminate()
-        web.proc.wait(timeout=5)
-        return web.core.at_once
-    assert together([lambda: web.get("api/k/ayse/v1/search?q=runs")[0], lambda: web.get("api/k/ayse/v1/search?q=waits")[0],
-                     stop], gap=0.05) == [200, 429, 0]
-    assert [c["path"] for c in web.core.calls] == ["/v1/search?q=runs"]
-
-
-def test_an_idle_server_stops_at_once(fresh):
-    web = fresh()
-    started = time.monotonic()
-    web.proc.terminate()
-    assert web.proc.wait(timeout=5) == 0 and time.monotonic() - started < 2
+def test_the_start_hold_is_the_longest_time_of_a_search():
+    env = {k: v for k, v in os.environ.items() if k not in ("START_HOLD_SECONDS", "MODEL_CALL_SECONDS")}
+    code = "import server; print(server.START_HOLD_SECONDS == server.MODEL_CALL_SECONDS >= 2 * 120)"
+    run = subprocess.run([sys.executable, "-B", "-c", code], cwd=SERVER.parent, env=env, capture_output=True, text=True)
+    assert run.stdout.strip() == "True", run.stderr
 
 
 def test_a_core_that_is_down_holds_no_place(fresh):  # no connection, so Core has no call
