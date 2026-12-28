@@ -26,6 +26,7 @@ Everything is under the path in `DEMO_TABAN` (for example `/poc/kutuphane/`). Th
 | `GET {T}api/hikaye/paket[?id=N]` | The story of the sample package: import row, trusted key, use policy, publication, Core status. |
 | `GET {T}api/mcp/araclar` | `tools/list` of Core `/mcp`, read with the `asistan` token. |
 | `GET {T}api/durum` | `hazir.json`, Core health, server time. |
+| `GET {T}api/sira` | `{"running", "waiting"}`: model calls that run now, and calls that wait for their turn. The page shows "model yoğun, sırada" from it. |
 
 Personas: `ayse`, `misafir`, `asistan`, `kurator`. Any other name gives `404`.
 
@@ -41,17 +42,32 @@ Anything not listed gets `403`. The path is decoded once, and that one value is 
 | POST | `jobs/{id}/cancel` | No body. |
 | POST | `notes` | Only for persona `asistan`. The body is rebuilt from `kind`, `text` and `origin`. The server sets `book` to the journal. |
 
-Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core call timeout 30 s. The routes that call a model (`search` and `ask`) share
-`ASK_PER_MINUTE` calls per minute and at most `MODEL_CONCURRENCY` calls at the same time. An `ask` job keeps its call until
-Core says that the job ended or is gone: a poll of the asking persona, or a check that one thread makes every
-`JOB_CHECK_SECONDS`. A job that runs longer than `JOB_CANCEL_SECONDS` is cancelled and keeps its call until it stops. When
-all calls are taken, the answer is `429` at once, with no call to Core. When the reply of Core to an `ask` is lost, or is not a 4xx and has no job id, the call
-stays taken: the check thread sends the same `ask` again (same key) to find the job, and cancels it. A restarted server
-first reads the open `ask` jobs from the database (role `vitrin_okur`: `id`, `principal`, `on_behalf_of` and `status`
-of `ask_job`, not the question) and keeps a call for each; until then `search` and `ask` answer `503`. When the seed
-file server answers `404` for the DSN, the database is new and there is nothing to read. Searches that Core still runs
-for the last server are not known; they end within seconds. Visitors also share `NOTES_PER_HOUR`
-notes per hour (the gateway hides client addresses). Other routes have no limit.
+Limits: request body 16 KiB, query 4096 characters, Core response 4 MiB, Core call timeout 30 s. `search` and `ask`
+share `ASK_PER_MINUTE` calls per minute. Visitors also share `NOTES_PER_HOUR` notes per hour (the gateway hides client
+addresses). Other routes have no limit.
+
+#### The queue for the model
+
+The model bridge allows the demo 2 calls at the same time (#306). Core runs 1 `ask` job at a time
+(`KUTUPHANE_JOB_WORKERS: 1` in `compose.yml`), and this server lets `MODEL_CONCURRENCY` (1) searches and notes through.
+The model calls of one job, one search or one note run one after the other, so this makes 2. Change these numbers only
+together with the limit of the bridge.
+
+A call that finds no free place waits: at most `QUEUE_SIZE` calls, each for at most `QUEUE_SECONDS`, in the order in
+which they came. When the queue is full or the wait ends, the answer is `429` with `Retry-After: 5`, and Core got no
+call. At most `ASK_JOBS` `ask` jobs are open; the next `ask` waits in the same queue.
+
+An `ask` job keeps its place until Core says that the job ended or is gone: a poll of the asking persona, or a check
+that one thread makes every `JOB_CHECK_SECONDS`. A job that runs longer than `JOB_CANCEL_SECONDS` is cancelled and keeps
+its place until it stops. When the reply of Core to an `ask` is lost, or is not a 4xx and has no job id, the place stays
+taken: the check thread sends the same `ask` again (same key) to find the job, and cancels it. A restarted server first
+reads the open `ask` jobs from the database (role `vitrin_okur`: `id`, `principal`, `on_behalf_of` and `status` of
+`ask_job`, not the question) and keeps a place for each; until then `ask` answers `503`. When the seed file server
+answers `404` for the DSN, the database is new and there is nothing to read. Searches that Core still runs for the last
+server are not known; they end within seconds.
+
+The page sends a question once. Core tries a model call again when the bridge is busy for a moment (v1.2.1), inside the
+same job.
 
 ## Seed files
 
@@ -85,7 +101,9 @@ does not stop the package story.
 | `PAKET_KITAP` | `tedarikci-paketi` | Book of the sample package. |
 | `DEFTER` | `ajan-defteri` | Journal for the notes of the agent. |
 | `ASK_PER_MINUTE`, `NOTES_PER_HOUR` | `20`, `30` | Shared limits (`ASK_PER_MINUTE` counts `search` and `ask` together). |
-| `MODEL_CONCURRENCY` | `4` | Model calls (`search`, `ask`) at the same time. |
+| `MODEL_CONCURRENCY` | `1` | Searches and notes at the same time. |
+| `ASK_JOBS` | `3` | Open `ask` jobs. Core refuses a fourth job of one persona. |
+| `QUEUE_SIZE`, `QUEUE_SECONDS` | `8`, `30` | Calls that may wait for the model, and how long each one waits. |
 | `JOB_CANCEL_SECONDS` | `300` | An `ask` job that runs longer is cancelled. |
 | `JOB_CHECK_SECONDS` | `5` | How often the server asks Core about the `ask` jobs that hold a call. |
 

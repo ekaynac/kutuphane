@@ -14,6 +14,8 @@ For the terms, read [concepts.md](concepts.md).
   web page: cited answers, the library with acceptance records, the same question as two users, the model call log,
   the agent journal, a signed package, the feed, erasure records, the MCP tools and health. Human acceptance is a
   recorded example; the curator web pages are not part of the demo. The data resets every night.
+- The demo sends the model bridge at most 2 calls at the same time (#306). More calls wait in a queue, and the page
+  says so; an error shows only when the wait ends.
 - The guest of the demo reads only a public book about the company (#305). The internal rules are in a staff book, and
   the demo test tries every read route as the guest.
 - The demo uses the released Core image and changes no product behaviour: no new tool, route, setting or migration.

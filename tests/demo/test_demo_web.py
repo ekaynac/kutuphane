@@ -46,7 +46,9 @@ class Stack:
                     "DEMO_TABAN": "poc/kutuphane", "DOSYA_ONBELLEK_SN": str(TTL),
                     "ASK_PER_MINUTE": "1000", "NOTES_PER_HOUR": "1000",
                     # the asks of the shared tests stay "running": only the tests of the slots set these two
-                    "MODEL_CONCURRENCY": "100", "JOB_CHECK_SECONDS": "3600", **env}
+                    "MODEL_CONCURRENCY": "100", "ASK_JOBS": "100", "JOB_CHECK_SECONDS": "3600",
+                    "QUEUE_SIZE": "0",  # nobody waits, so a taken slot shows as a 429 at once; the queue has its tests
+                    **env}
         self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=settings, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 10
         while True:
@@ -381,6 +383,79 @@ def test_a_refused_ask_does_not_use_the_budget(fresh):
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
 
 
+def guest_asks(web) -> int:
+    """The status of an ask of the guest: 202, or 429 when the ask slots are taken."""
+    return web.post("api/k/misafir/v1/ask", {"question": "g"})[0]
+
+
+def together(calls: list, gap: float = 0.0) -> list:
+    """The results of the calls, which start one after the other with `gap` seconds between them."""
+    out = [None] * len(calls)
+
+    def run(i):
+        out[i] = calls[i]()
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(calls))]
+    for t in threads:
+        t.start()
+        time.sleep(gap)
+    for t in threads:
+        t.join()
+    return out
+
+
+def sira(web) -> dict:
+    return json.loads(web.get("api/sira")[2])
+
+
+def test_calls_wait_for_their_turn_in_order(fresh):  # #306
+    web = fresh(MODEL_CONCURRENCY="1", QUEUE_SIZE="8")
+    web.core.search_delay = 0.2
+    note = {"kind": "finding", "text": "n"}
+    got = together([lambda: web.get("api/k/ayse/v1/search?q=1"), lambda: web.get("api/k/misafir/v1/search?q=2"),
+                    lambda: web.post("api/k/asistan/v1/notes", note), lambda: web.get("api/k/ayse/v1/search?q=3"),
+                    lambda: sira(web)], gap=0.03)
+    assert [r[0] for r in got[:4]] == [200, 200, 201, 200]
+    assert web.core.most_at_once == 1  # a note uses the model too
+    assert [c["path"][-1] for c in web.core.calls] == ["1", "2", "3"]
+    assert got[4] == {"running": 1, "waiting": 3} and sira(web) == {"running": 0, "waiting": 0}
+
+
+def test_a_full_queue_and_a_long_wait_give_429_with_retry_after(fresh):
+    web = fresh(MODEL_CONCURRENCY="1", QUEUE_SIZE="1", QUEUE_SECONDS="0.3")
+    web.core.search_delay = 0.9
+    started = time.monotonic()
+    took = {}
+
+    def search(q):
+        status, headers, _ = web.get(f"api/k/ayse/v1/search?q={q}")
+        took[q] = time.monotonic() - started
+        return status, headers.get("retry-after")
+    assert together([lambda: search("runs"), lambda: search("waits"), lambda: search("full")], gap=0.05) == [
+        (200, None), (429, "5"), (429, "5")]
+    assert took["full"] < 0.25 < took["waits"] < 0.8  # the first at once, the second after its wait
+    assert len(web.core.calls) == 1 and sira(web) == {"running": 0, "waiting": 0}
+
+
+def test_an_ask_waits_for_an_open_job_and_makes_one_job(fresh):
+    web = fresh(ASK_JOBS="1", QUEUE_SIZE="8", JOB_CHECK_SECONDS="0.1")
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+
+    def end_the_first_job():
+        time.sleep(0.4)
+        assert [e["path"] for e in web.core.log] == ["/v1/ask"] and sira(web)["waiting"] == 1
+        web.core.job_state = "succeeded"
+        return True
+    assert together([lambda: guest_asks(web), end_the_first_job]) == [202, True]
+    assert [e["path"] for e in web.core.log] == ["/v1/ask"] * 2 and len(web.core.job_owner) == 2
+
+
+def test_a_running_ask_does_not_hold_up_a_search(fresh):  # Core runs 1 job, and 1 more call fits the bridge
+    web = fresh(ASK_JOBS="1", MODEL_CONCURRENCY="1")
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
+    assert web.get("api/k/misafir/v1/search?q=a")[0] == 200 and guest_asks(web) == 429
+    assert sira(web) == {"running": 1, "waiting": 0}
+
+
 def test_only_a_few_model_calls_run_at_once(fresh):
     web = fresh(MODEL_CONCURRENCY="1")
     web.core.search_delay = 0.6
@@ -396,53 +471,53 @@ def test_only_a_few_model_calls_run_at_once(fresh):
 
 
 def test_a_running_ask_job_keeps_its_slot_until_it_ends(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    web = fresh(ASK_JOBS="1", JOB_CHECK_SECONDS="0.1")
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # the model still works on the job after the 202
+    assert guest_asks(web) == 429  # the model still works on the job after the 202
     web.core.job_state = "succeeded"
     time.sleep(0.3)  # the check thread sees the end of the job
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+    assert guest_asks(web) == 202
 
 
 def test_a_refused_model_call_does_not_call_core(fresh):
-    web = fresh(MODEL_CONCURRENCY="1")
+    web = fresh(ASK_JOBS="1")
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
-    assert [web.get(f"api/k/misafir/v1/search?q={i}")[0] for i in range(5)] == [429] * 5
-    assert web.core.calls == []  # no job check and no search: the check thread is the only one that asks Core
+    assert [guest_asks(web) for _ in range(5)] == [429] * 5
+    assert web.core.calls == [] and len(web.core.log) == 1  # no job check: only the check thread asks Core
 
 
 def test_a_poll_by_the_asker_frees_the_slot_and_a_poll_by_another_does_not(fresh):
-    web = fresh(MODEL_CONCURRENCY="1")
+    web = fresh(ASK_JOBS="1")
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
     assert web.get("api/k/misafir/v1/jobs/jb_1")[0] == 404  # Core hides the job from another persona
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
+    assert guest_asks(web) == 429
     web.core.job_state = "failed"
     assert web.get("api/k/ayse/v1/jobs/jb_1")[0] == 200
     web.core.job_state = "running"  # only the poll above can have freed the slot
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+    assert guest_asks(web) == 202
 
 
 def test_a_job_that_runs_too_long_is_cancelled_and_keeps_its_slot_until_it_stops(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_CANCEL_SECONDS="0.3", JOB_CHECK_SECONDS="0.1")
+    web = fresh(ASK_JOBS="1", JOB_CANCEL_SECONDS="0.3", JOB_CHECK_SECONDS="0.1")
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
     time.sleep(0.6)  # no traffic at all: the check thread cancels the job
     assert [e["path"] for e in web.core.log] == ["/v1/ask", "/v1/jobs/jb_1/cancel"]  # one cancel is enough
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core still runs the job after the cancel
+    assert guest_asks(web) == 429  # Core still runs the job after the cancel
     web.core.job_state = "cancelled"
     time.sleep(0.3)
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+    assert guest_asks(web) == 202
 
 
 def test_a_cancel_that_fails_is_sent_again(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_CANCEL_SECONDS="0.3", JOB_CHECK_SECONDS="0.1")
+    web = fresh(ASK_JOBS="1", JOB_CANCEL_SECONDS="0.3", JOB_CHECK_SECONDS="0.1")
     web.core.cancel_errors = 1
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
     time.sleep(0.8)  # the first cancel gets a 503, the next round sends it again, and Core answers
     assert [e["path"] for e in web.core.log] == ["/v1/ask"] + ["/v1/jobs/jb_1/cancel"] * 2  # no third cancel
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core still runs the job
+    assert guest_asks(web) == 429  # Core still runs the job
     web.core.job_state = "cancelled"
     time.sleep(0.3)
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+    assert guest_asks(web) == 202
 
 
 # --- a restarted web server -----------------------------------------------------------------------------------
@@ -455,51 +530,49 @@ def open_job(conn, job_id: str, principal: str, on_behalf_of: str | None = None)
                  "VALUES (%s, %s, %s, 'c', 'q', '{}', 'running')", (job_id, principal, on_behalf_of))
 
 
-def test_model_calls_wait_until_the_open_jobs_are_read(fresh):
+def test_an_ask_waits_until_the_open_jobs_are_read(fresh):
     web = fresh(files={"vitrin_okur.dsn": b"postgresql://vitrin_okur@127.0.0.1:1/kutuphane\n"},
                 JOB_CHECK_SECONDS="0.1")  # a seeded DSN, but no database answers
-    assert web.get("api/k/ayse/v1/search?q=a")[0] == 503
-    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 503
-    assert web.get("api/k/ayse/v1/books")[0] == 200  # other routes do not wait
-    assert [c["path"] for c in web.core.calls] == ["/v1/books"] and web.core.log == []
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 503 and web.core.log == []
+    assert web.get("api/k/ayse/v1/books")[0] == 200 == web.get("api/k/ayse/v1/search?q=a")[0]  # only an ask waits
     del web.seed.files["vitrin_okur.dsn"]  # Core reseeds: the database is new, so no job of the last server runs
     time.sleep(1.0)
-    assert web.get("api/k/ayse/v1/search?q=b")[0] == 200
+    assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
 
 
 def test_a_restarted_web_server_holds_the_running_jobs_of_the_last_one(conn, fresh):
     open_job(conn, JOB_A, "user:ayse.yilmaz")
     web = fresh(files={"vitrin_okur.dsn": os.environ["KUTUPHANE_TEST_DSN"].encode()}, jobs={JOB_A: "ayse"},
-                MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core still runs the job of the last web server
+                ASK_JOBS="1", JOB_CHECK_SECONDS="0.1")
+    assert guest_asks(web) == 429  # Core still runs the job of the last web server
     web.core.job_state = "succeeded"
     time.sleep(0.4)
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+    assert guest_asks(web) == 202
 
 
 def test_open_jobs_beyond_the_slots_wait_for_a_slot(conn, fresh):
     open_job(conn, JOB_A, "user:ayse.yilmaz")
     open_job(conn, JOB_B, "agent:demo-asistan", "user:ayse.yilmaz")  # the assistant works on behalf of Ayşe
     web = fresh(files={"vitrin_okur.dsn": os.environ["KUTUPHANE_TEST_DSN"].encode()},
-                jobs={JOB_A: "ayse", JOB_B: "asistan"}, MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+                jobs={JOB_A: "ayse", JOB_B: "asistan"}, ASK_JOBS="1", JOB_CHECK_SECONDS="0.1")
     del web.core.job_owner[JOB_A]  # Core: the first job is gone
     time.sleep(0.4)
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # the second job took its slot
+    assert guest_asks(web) == 429  # the second job took its slot
     del web.core.job_owner[JOB_B]
     time.sleep(0.4)
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+    assert guest_asks(web) == 202
 
 
 def test_a_job_keeps_its_slot_while_the_tokens_cannot_be_read(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    web = fresh(ASK_JOBS="1", JOB_CHECK_SECONDS="0.1")
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 202
     web.seed.offline = True
     time.sleep(0.4)  # the check thread cannot ask Core: no token
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # not 503: the slot is still taken
+    assert guest_asks(web) == 429  # not 503: the slot is still taken
     web.seed.offline = False
     web.core.job_state = "succeeded"
     time.sleep(0.4)
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 200
+    assert guest_asks(web) == 202
 
 
 # Core makes the job, and then the web server cannot learn it from the reply
@@ -509,50 +582,51 @@ UNCLEAR_REPLIES = {"500": (500, {"error": "upstream"}), "503": (503, {"error": "
 
 @pytest.mark.parametrize("lose", ["drop", *UNCLEAR_REPLIES])
 def test_a_lost_ask_reply_keeps_the_slot_and_the_job_is_found_and_cancelled(fresh, lose):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    web = fresh(ASK_JOBS="1", JOB_CHECK_SECONDS="0.1")
     if lose == "drop":
         web.core.ask_drops = 1  # the connection closes with no reply
     else:
         web.core.ask_bad_reply = UNCLEAR_REPLIES[lose]
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == (502 if lose == "drop" else UNCLEAR_REPLIES[lose][0])
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429  # Core may run the job
+    assert guest_asks(web) == 429  # Core may run the job
     time.sleep(0.5)
     asks = [json.loads(e["body"])["idempotency_key"] for e in web.core.log if e["path"] == "/v1/ask"]
     assert len(asks) == 2 and asks[0] == asks[1]  # sent again with the same key: Core gives the same job
     assert web.core.log[-1]["path"] == "/v1/jobs/jb_1/cancel"  # nobody waits for its answer
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 429  # Core still runs it after the cancel
+    assert guest_asks(web) == 429  # Core still runs it after the cancel
     web.core.job_state = "cancelled"
     time.sleep(0.3)
-    assert web.get("api/k/misafir/v1/search?q=c")[0] == 200
+    assert guest_asks(web) == 202
 
 
 def test_a_lost_ask_whose_job_exists_keeps_its_slot_through_401_and_the_job_limit(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    web = fresh(ASK_JOBS="1", JOB_CHECK_SECONDS="0.1")
     web.core.ask_drops = 1  # Core makes the job, and its reply is lost
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 502
     web.core.ask_unauthorized = True  # the retry is refused for its token: no proof about the job
     time.sleep(0.4)
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
+    assert guest_asks(web) == 429
     web.core.ask_unauthorized, web.core.ask_limit = False, True
     time.sleep(0.4)  # at the job limit Core still gives the job of a known key; the check thread cancels it
     assert web.core.log[-1]["path"] == "/v1/jobs/jb_1/cancel"
-    assert web.get("api/k/misafir/v1/search?q=b")[0] == 429  # the job still runs
-    web.core.job_state = "cancelled"
+    assert guest_asks(web) == 429  # the job still runs
+    web.core.job_state, web.core.ask_limit = "cancelled", False
     time.sleep(0.3)
-    assert web.get("api/k/misafir/v1/search?q=c")[0] == 200
+    assert guest_asks(web) == 202
 
 
 def test_a_lost_ask_with_no_job_frees_its_slot_when_core_proves_it(fresh):
-    web = fresh(MODEL_CONCURRENCY="1", JOB_CHECK_SECONDS="0.1")
+    web = fresh(ASK_JOBS="1", JOB_CHECK_SECONDS="0.1")
     web.core.ask_drops_early, web.core.ask_limit = 1, True  # the connection closes before Core makes a job
     assert web.post("api/k/ayse/v1/ask", {"question": "q"})[0] == 502
     time.sleep(0.4)  # the retry gets 429: Core looked the key up first and found no job
     assert web.core.job_owner == {}  # Core never made a job
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 200
+    web.core.ask_limit = False
+    assert guest_asks(web) == 202
 
 
 def test_a_job_keeps_its_slot_when_the_visitor_hangs_up(fresh):
-    web = fresh(MODEL_CONCURRENCY="1")
+    web = fresh(ASK_JOBS="1")
     web.core.ask_delay = 0.3
     body = json.dumps({"question": "q"}).encode()
     s = socket.create_connection(("127.0.0.1", web.port))
@@ -563,13 +637,13 @@ def test_a_job_keeps_its_slot_when_the_visitor_hangs_up(fresh):
     s.close()  # a reset: the 202 of Core cannot reach the visitor
     time.sleep(0.5)
     assert [e["path"] for e in web.core.log] == ["/v1/ask"]  # Core took the job, and the model works on it
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
+    assert guest_asks(web) == 429
 
 
 def test_two_asks_keep_two_slots(fresh):
-    web = fresh(MODEL_CONCURRENCY="2")
+    web = fresh(ASK_JOBS="2")
     assert [web.post("api/k/ayse/v1/ask", {"question": "q"})[0] for _ in range(2)] == [202, 202]  # jb_1 and jb_2
-    assert web.get("api/k/misafir/v1/search?q=a")[0] == 429
+    assert guest_asks(web) == 429
 
 
 # --- what Core sends back ------------------------------------------------------------------------------------

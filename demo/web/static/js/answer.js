@@ -15,8 +15,13 @@ export async function runAsk(mount, persona, question, signal) {
   try {
     const answer = await ask(persona, question, {
       signal,
-      onStatus: (job, ms) => { status.textContent = `${job.status === "queued" ? "Sırada bekliyor" : "Model cevabı hazırlıyor"} · ${Math.round(ms / 1000)} sn`; },
+      onStatus: (state, ms) => {
+        // a job is "queued" for a moment also when nobody else asks
+        const text = state === "queued" && ms < 3000 ? "Soru gönderildi" : state === "queued" || state === "waiting" ? "Model yoğun, sırada" : "Model cevabı hazırlıyor";
+        status.textContent = `${text} · ${Math.round(ms / 1000)} sn`;
+      },
     });
+    status.textContent = "Cevap hazır, kaynaklar denetleniyor…";
     clear(mount).append(answerView(answer, await found, persona));
   } catch (e) {
     if (isAbort(e)) return;

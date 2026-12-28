@@ -47,7 +47,13 @@ MAX_UPSTREAM = 4 * 1024 * 1024  # a Core response that we pass on
 MAX_QUERY = 4096
 CORE_TIMEOUT = 30               # seconds; long answers use a background job, so no call waits for a model
 ASK_PER_MINUTE = int(os.environ.get("ASK_PER_MINUTE", "20"))  # model calls per minute: search and ask together
-MODEL_CONCURRENCY = int(os.environ.get("MODEL_CONCURRENCY", "4"))  # model calls at the same time
+# The bridge allows this subject 2 model calls at the same time (#306). Core runs 1 ask job at a time
+# (KUTUPHANE_JOB_WORKERS), and the stages of a job, a search or a note run one after the other. So 1 more call fits.
+MODEL_CONCURRENCY = int(os.environ.get("MODEL_CONCURRENCY", "1"))  # searches and notes at the same time
+ASK_JOBS = int(os.environ.get("ASK_JOBS", "3"))  # open ask jobs; Core itself refuses a fourth of one persona
+QUEUE_SIZE = int(os.environ.get("QUEUE_SIZE", "8"))  # calls that may wait for their turn, all visitors together
+QUEUE_SECONDS = float(os.environ.get("QUEUE_SECONDS", "30"))  # how long a call waits for its turn
+BUSY = "Model şu an yoğun ve sıra dolu; birkaç saniye sonra yeniden dene."
 JOB_CANCEL_SECONDS = float(os.environ.get("JOB_CANCEL_SECONDS", "300"))  # an ask job that runs longer is cancelled
 JOB_CHECK_SECONDS = float(os.environ.get("JOB_CHECK_SECONDS", "5"))  # how often one thread asks Core about held jobs
 JOB_ENDED = {"succeeded", "failed", "cancelled"}
@@ -146,9 +152,57 @@ class Limiter:
             return True
 
 
-MODEL_LIMIT = Limiter(ASK_PER_MINUTE, 60)  # one budget for every route that calls a model
-MODEL_SLOTS = threading.BoundedSemaphore(MODEL_CONCURRENCY)
-MODEL_ROUTES = {("GET", "search"), ("POST", "ask")}
+class Slots:
+    """At most `count` holders at the same time. `take` waits for its turn in a queue that all `Slots` share: at most
+    QUEUE_SIZE callers, each for at most QUEUE_SECONDS. The first caller in the queue is served first."""
+
+    changed = threading.Condition()  # guards every field of every Slots
+    waiting = 0  # callers in the shared queue
+
+    def __init__(self, count: int):
+        self.count, self.used, self.line = count, 0, deque()
+
+    def take_now(self) -> bool:
+        with Slots.changed:
+            if self.used >= self.count or self.line:
+                return False
+            self.used += 1
+            return True
+
+    def take(self) -> bool:
+        if self.take_now():
+            return True
+        me, deadline = object(), time.monotonic() + QUEUE_SECONDS
+        with Slots.changed:
+            if Slots.waiting >= QUEUE_SIZE:
+                return False
+            Slots.waiting += 1
+            self.line.append(me)
+            try:
+                while self.used >= self.count or self.line[0] is not me:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return False
+                    Slots.changed.wait(left)
+                self.used += 1
+                return True
+            finally:
+                Slots.waiting -= 1
+                self.line.remove(me)
+                Slots.changed.notify_all()  # the next one in the line may go now
+
+    def release(self) -> None:
+        with Slots.changed:
+            if self.used < 1:
+                raise RuntimeError("a slot was given back twice")
+            self.used -= 1
+            Slots.changed.notify_all()
+
+
+MODEL_LIMIT = Limiter(ASK_PER_MINUTE, 60)  # one budget for search and ask
+CALL_SLOTS = Slots(MODEL_CONCURRENCY)  # held until Core answers
+ASK_SLOTS = Slots(ASK_JOBS)  # held until the job ends (see HeldJobs)
+SLOTS_OF = {("GET", "search"): CALL_SLOTS, ("POST", "notes"): CALL_SLOTS, ("POST", "ask"): ASK_SLOTS}
 # (principal, on_behalf_of) of each persona in Core (core/baslat.py): a job found in the database is checked with the
 # token of its persona, because Core answers 404 to everyone else
 JOB_OWNERS = {("user:ayse.yilmaz", None): "ayse", ("user:misafir", None): "misafir",
@@ -165,19 +219,19 @@ def json_field(data: bytes, key: str):
 
 
 class HeldJobs:
-    """Background ask jobs. The model works after Core answered 202, so each job keeps its model slot until Core says
+    """Background ask jobs. The model works after Core answered 202, so each job keeps its ask slot until Core says
     that the job ended or is gone. A job that runs longer than JOB_CANCEL_SECONDS is cancelled, and keeps its slot until
     it stops; Core fails a job whose worker stops, so no slot is held for ever.
 
     One thread asks Core about the held jobs every JOB_CHECK_SECONDS, whatever the traffic. A visitor request never
-    asks Core about a job that is not its own: when all slots are taken, the answer is 429 at once.
+    asks Core about a job that is not its own: when all slots are taken, a new ask waits in the queue (see Slots).
 
     An ask whose reply from Core was lost also keeps its slot: Core may have made the job. The check thread sends the
     same ask again (same idempotency key) to learn the job, and cancels it, because nobody waits for its answer.
 
-    A restarted web server does not know the jobs of the last one, and Core still runs them. Before the first model
-    call it reads the open ask jobs from the database and holds a slot for each (see `recover`); until then the model
-    routes answer 503. A job that gets no slot (more open jobs than slots) waits for the slot of the next job that ends.
+    A restarted web server does not know the jobs of the last one, and Core still runs them. Before the first ask it
+    reads the open ask jobs from the database and holds a slot for each (see `recover`); until then an ask gets 503.
+    A job that gets no slot (more open jobs than slots) waits for the slot of the next job that ends.
     Searches that Core still runs for the last web server are not known: they end within seconds."""
 
     def __init__(self):
@@ -218,7 +272,7 @@ class HeldJobs:
                 if persona is None or row["id"] in self.jobs:
                     continue  # only the personas of the showcase ask; a job held already has its slot
                 self.jobs[row["id"]] = (persona, cancel_at)
-                if not MODEL_SLOTS.acquire(blocking=False):
+                if not ASK_SLOTS.take_now():
                     self.waiting.append(row["id"])
                 found += 1
         log.info("open ask jobs of the last web server: %d", found)
@@ -266,7 +320,7 @@ class HeldJobs:
             if isinstance(job_id, str):
                 self.jobs[job_id] = (persona, 0.0)  # cancel it now: the visitor got an error, not the job
         if not isinstance(job_id, str):
-            MODEL_SLOTS.release()
+            ASK_SLOTS.release()
 
     def hold(self, job_id: str, persona: str) -> None:
         """Keep the caller's slot for the job. Each ask has its own idempotency key, so Core makes a new job for it."""
@@ -287,7 +341,7 @@ class HeldJobs:
             if self.waiting:
                 self.waiting.pop(0)  # the slot goes to a held job that had none
                 return
-        MODEL_SLOTS.release()
+        ASK_SLOTS.release()
 
     def reap(self) -> None:
         """One round of the check thread: ask Core about every held job, free the slots of the jobs that ended or are
@@ -773,8 +827,8 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status: int, value, extra: dict | None = None) -> None:
         self.send_bytes(status, to_json(value), "application/json; charset=utf-8", extra)
 
-    def fail(self, status: int, message: str) -> None:
-        self.send_json(status, {"error": message})
+    def fail(self, status: int, message: str, retry_after: int | None = None) -> None:
+        self.send_json(status, {"error": message}, None if retry_after is None else {"Retry-After": str(retry_after)})
 
     def read_body(self) -> bytes | None:
         """The request body, or None after an error answer (too large, or not a length)."""
@@ -871,6 +925,10 @@ class Handler(BaseHTTPRequestHandler):
             except CoreError as exc:
                 core = {"ok": False, "http": None, "error": str(exc)}
             self.send_json(200, {"ready": ready_info(), "core": core, "server_time": datetime.now(timezone.utc)})
+        elif name == "sira":  # the page asks this while a call of its visitor waits
+            with Slots.changed:
+                state = {"running": min(ASK_SLOTS.used, 1) + CALL_SLOTS.used, "waiting": Slots.waiting}
+            self.send_json(200, state)
         elif name == "mcp/araclar":
             status, body = mcp_tools()
             self.send_json(status, body)
@@ -922,8 +980,8 @@ class Handler(BaseHTTPRequestHandler):
             body = self.checked_body(persona, path, raw)
             if body is None:
                 return
-        slot = (method, path) in MODEL_ROUTES
-        if slot and not self.take_model_slot():
+        slots = SLOTS_OF.get((method, path))
+        if slots is not None and not self.take_model_slot(slots):
             return
         held = False
         try:
@@ -931,7 +989,7 @@ class Handler(BaseHTTPRequestHandler):
                 reply = self.ask_core(method, persona, path, query, body)
             except CoreError as exc:
                 log.warning("core call failed: %s %s: %s", method, path, exc)
-                if slot and (method, path) == ("POST", "ask"):
+                if slots is ASK_SLOTS:
                     held = HELD_JOBS.hold_lost(persona, body)  # Core may have taken the job
                 self.fail(502, "the library core did not answer")
                 return
@@ -940,8 +998,8 @@ class Handler(BaseHTTPRequestHandler):
                 held = self.track_job(method, persona, path, status, data, body)  # before the write, which can fail
                 self.send_core_reply(path, status, head, data)
         finally:
-            if slot and not held:
-                MODEL_SLOTS.release()
+            if slots is not None and not held:
+                slots.release()
 
     def track_job(self, method: str, persona: str, path: str, status: int, data: bytes, body: bytes | None) -> bool:
         """True when an ask keeps the slot of this request. A 2xx with a job id holds that job. Only a 4xx proves that
@@ -962,19 +1020,19 @@ class Handler(BaseHTTPRequestHandler):
                 HELD_JOBS.end(parts[1], persona)
         return False
 
-    def take_model_slot(self) -> bool:
-        """Routes that call a model share one budget per minute and a small number of calls at once. A running ask
-        job counts as a call (see HeldJobs). Until the open jobs of the last web server are held, the answer is 503.
-        """
-        if not HELD_JOBS.ready.is_set():
+    def take_model_slot(self, slots: Slots) -> bool:
+        """A call that uses the model takes its turn here; it waits in the queue when the model is busy. Search and
+        ask also share one budget per minute (a note has its own, see `checked_body`). An ask gets 503 until the open
+        jobs of the last web server are held."""
+        if slots is ASK_SLOTS and not HELD_JOBS.ready.is_set():
             self.fail(503, "Demo hazırlanıyor; birkaç saniye sonra yeniden dene.")
             return False
-        if not MODEL_SLOTS.acquire(blocking=False):
-            self.fail(429, "Şu an çok fazla model çağrısı sürüyor; birkaç saniye sonra yeniden dene.")
+        is_note = slots is CALL_SLOTS and self.command == "POST"
+        if not is_note and not MODEL_LIMIT.take():  # before the wait: nobody waits for a refusal
+            self.fail(429, "Şu an çok fazla soru soruldu; bir dakika bekleyip yeniden dene.", 30)
             return False
-        if not MODEL_LIMIT.take():
-            MODEL_SLOTS.release()
-            self.fail(429, "Şu an çok fazla soru soruldu; bir dakika bekleyip yeniden dene.")
+        if not slots.take():
+            self.fail(429, BUSY, 5)
             return False
         return True
 
