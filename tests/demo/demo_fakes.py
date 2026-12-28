@@ -38,7 +38,10 @@ class FakeCore:
         self.valid: set[str] = set()
         self.healthy = True
         self.feed = True
-        self.search_delay = 0.0  # seconds that GET /v1/search takes, to hold a slot of the web server
+        self.search_delay = 0.0  # seconds that GET /v1/search and POST /v1/notes take, to hold a slot of the web server
+        self.search_drops = 0  # the next searches whose connection closes while the model works on them
+        self.at_once = self.most_at_once = 0  # searches and notes at the same time: now, and the most so far
+        self.counting = threading.Lock()
         self.job_state = "running"  # the status of every ask job
         self.ask_delay = 0.0  # seconds that POST /v1/ask takes
         self.cancel_errors = 0  # the next cancels that fail with a 503
@@ -72,6 +75,14 @@ class FakeCore:
                 auth = self.headers.get("Authorization", "")
                 return auth[7:] if auth.startswith("Bearer ") else None
 
+            def use_model(self):
+                with core.counting:
+                    core.at_once += 1
+                    core.most_at_once = max(core.most_at_once, core.at_once)
+                time.sleep(core.search_delay)
+                with core.counting:
+                    core.at_once -= 1
+
             def do_GET(self):
                 if self.path == "/healthz":
                     return self.reply(200 if core.healthy else 503, {"ok": core.healthy})
@@ -84,7 +95,12 @@ class FakeCore:
                 if self.path.startswith("/v1/whoami"):
                     return self.reply(200, {"principal": f"user:{token[4:]}"})  # never echo the token
                 if self.path.startswith("/v1/search"):
-                    time.sleep(core.search_delay)
+                    if core.search_drops:
+                        core.search_drops -= 1
+                        threading.Thread(target=self.use_model, daemon=True).start()
+                        self.close_connection = True
+                        return None
+                    self.use_model()
                     return self.reply(200, {"results": []})
                 if self.path.startswith("/v1/books"):
                     return self.reply(200, {"books": []})
@@ -142,6 +158,7 @@ class FakeCore:
                         return self.reply(status, body)
                     return self.reply(200 if again else 202, {"job_id": job_id, "status": "queued"})
                 if self.path == "/v1/notes":
+                    self.use_model()
                     return self.reply(201, {"ref": "ajan-defteri@nt_x", "status": "created", "origin": "model"})
                 if self.path.startswith("/v1/jobs/"):  # cancel: a running job only stops when its worker sees it
                     if core.cancel_errors:

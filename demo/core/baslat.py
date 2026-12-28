@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entrypoint of the demo `core` service (Kütüphane v1.2.0 with sample data).
+"""Entrypoint of the demo `core` service (Kütüphane v1.2.1 with sample data).
 
 What it does, in order:
 1. Seed (first start, or after the nightly reset): reset the demo database, migrate, give the database roles their
@@ -15,7 +15,7 @@ a restart. The files for the `web` service (tokens, `hazir.json`) are served ove
 network, because there is no volume that the two services can share.
 
 The demo database uses trust authentication on the private compose network. The product is not changed: every step
-is a `kutuphane` command of v1.2.0, an HTTP call to Core, or one SQL file.
+is a `kutuphane` command of v1.2.1, an HTTP call to Core, or one SQL file.
 """
 import json
 import os

@@ -11,6 +11,7 @@ The stack comes from deploy/demo_ci/compose.override.yml (stub model bridge, web
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -225,6 +226,54 @@ def guest_isolation() -> None:
            status == 200 and not [t for t in SUPPLIER_TEXT if t.casefold() in text], (status, text[:300]))
 
 
+def model_calls(after: int = 0) -> list[dict]:
+    """The rows of model_call with an id above `after`, oldest first."""
+    status, body = jcall("GET", "api/kayit/model-calls?limit=200")
+    return sorted((r for r in body["rows"] if r["id"] > after), key=lambda r: r["id"]) if status == 200 else []
+
+
+def busy_model() -> None:
+    """#306: the bridge allows 2 calls at the same time (the stub answers 429 to a third). Two people ask at the same
+    moment, each with the search that the page sends too, and the assistant writes a note: everybody gets an answer."""
+    last = model_calls()[-1]["id"]
+    question = "Yıllık izin talebi kaç gün önce yapılır?"
+    search = f"v1/search?q={urllib.parse.quote(question)}&k=8"
+    calls = {
+        "ayse asks": lambda: settle("ayse", {"question": question}),
+        "misafir asks": lambda: settle("misafir", {"question": question}),
+        "ayse searches": lambda: jcall("GET", f"api/k/ayse/{search}"),
+        "misafir searches": lambda: jcall("GET", f"api/k/misafir/{search}"),
+        "asistan writes a note": lambda: jcall("POST", "api/k/asistan/v1/notes", {
+            "kind": "finding", "text": "CI notu: model yoğunken yazılan not."})}
+    got = {}
+    threads = [threading.Thread(target=lambda name=name, call=call: got.update({name: call()}))
+               for name, call in calls.items()]
+    for t in threads:
+        t.start()
+    seen = []
+    while any(t.is_alive() for t in threads):
+        seen.append(jcall("GET", "api/sira")[1])
+        time.sleep(0.05)
+    for name in ("ayse asks", "misafir asks"):
+        ok(f"busy: {name} and gets an answer", got[name][0] == 200 and got[name][1].get("status") == "answered", got[name])
+    for name in ("ayse searches", "misafir searches"):
+        ok(f"busy: {name} and every stage works", got[name][0] == 200 and got[name][1]["results"]
+           and "failed" not in got[name][1].get("retrieval", {}).values(), got[name])
+    ok("busy: asistan writes a note", got["asistan writes a note"][0] == 201, got["asistan writes a note"])
+    ok("busy: the page could see the queue", any(s["waiting"] for s in seen) and all(s["running"] <= 2 for s in seen), seen)
+    ok("busy: the queue is empty at the end", jcall("GET", "api/sira") == (200, {"running": 0, "waiting": 0}))
+    rows = model_calls(last)
+    ok("busy: never more than 2 calls at the same time", rows and all(r["http_status"] == 200 for r in rows), rows)
+    ok("busy: one question makes one model answer", sum(r["route"] == "chat-ajan" for r in rows) == 2, rows)
+
+    for word, first in (("KÖPRÜ-YOĞUN", 429), ("KÖPRÜ-KOPUK", None)):
+        last = model_calls()[-1]["id"]
+        status, result = settle("ayse", {"question": f"{word}: {question}"})
+        chats = [r["http_status"] for r in model_calls(last) if r["route"] == "chat-ajan"]
+        ok(f"busy: the answer comes after a first call with {first or 'no answer'}", status == 200
+           and result.get("status") == "answered" and chats == [first, 200], (status, result, chats))
+
+
 def check() -> None:
     saw_503 = ready_wait(True)
     ok("saglik: 503 while core seeds, then 200", saw_503, "never saw 503 before 200")
@@ -303,6 +352,7 @@ def check() -> None:
                                             + urllib.parse.quote(result["evidence"][0]["citation"]))[0] == 200)
     sample_questions()
     guest_isolation()
+    busy_model()
 
     # --- records, package story, MCP, feed --------------------------------------------------------------------------
     status, calls = jcall("GET", "api/kayit/model-calls?limit=5")
